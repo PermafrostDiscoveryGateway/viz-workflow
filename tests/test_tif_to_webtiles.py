@@ -1,4 +1,5 @@
 import logging
+from pathlib import Path
 
 import morecantile
 import numpy as np
@@ -268,3 +269,102 @@ def test_run_workflow_tiles_geotiffs_and_writes_capabilities(tmp_path):
     assert list((tmp_path / "geotiff" / "WGS1984Quad").rglob("*.tif"))
     capabilities = (tmp_path / "input" / "WMTSCapabilities.xml").read_text()
     assert "value" in capabilities
+
+
+@pytest.mark.parametrize("nodata_val", [0, -9999.0, -9999.9, 0.1, -3.4e38, np.nan])
+@pytest.mark.parametrize("value_range", [(0, 10), (None, None)])
+def test_configured_nodata_val_is_transparent(tmp_path, nodata_val, value_range):
+    tms = morecantile.tms.get("WGS1984Quad")
+    tile = morecantile.Tile(8, 3, 3)
+    data = np.full((16, 16), nodata_val, dtype="float32")
+    data[8:] = 5
+    data[8:, 8:] = 10
+    tif = write_tif(tmp_path / "in.tif", data, tms.xy_bounds(tile), nodata=None)
+
+    [png] = generate_tiles_from_tif(
+        [tif],
+        path_manager_for(tmp_path, "WGS1984Quad"),
+        tms=tms,
+        min_z=3,
+        max_z=3,
+        styles=[BandStyle("v", GRAY, value_range, nodata_val)],
+    )
+
+    alpha = np.asarray(Image.open(png))[..., 3]
+    assert (alpha[:128] == 0).all()
+    assert (alpha[128:] == 255).all()
+    # With no configured range, nodata must not stretch the color scale
+    lo, hi = (0, 10) if value_range[0] is not None else (5, 10)
+    assert rgba(png, 192, 64) == gray(5, lo, hi)
+    assert rgba(png, 192, 192) == gray(10, lo, hi)
+
+
+@pytest.mark.parametrize("file_nodata", [NODATA, -9999.9, None])
+@pytest.mark.parametrize("nodata_val", [None, 0, 0.1])
+def test_rerendering_geotiff_tiles_reproduces_web_tiles(
+    tmp_path, file_nodata, nodata_val
+):
+    data = np.tile(np.linspace(1, 100, 64, dtype="float32"), (64, 1))
+    data[:20, :20] = np.nan if file_nodata is None else file_nodata
+    if nodata_val is not None:
+        data[40:, 40:] = nodata_val
+    write_tif(tmp_path / "in" / "a.tif", data, (-150, 60, -140, 70), nodata=file_nodata)
+    config = {
+        "dir_input": str(tmp_path / "in"),
+        "ext_input": ".tif",
+        "dir_web_tiles": str(tmp_path / "web_tiles"),
+        "dir_geotiff": str(tmp_path / "geotiff"),
+        "filename_rasterization_events": str(tmp_path / "events.csv"),
+        "filename_rasters_summary": str(tmp_path / "summary.csv"),
+        "z_range": (0, 4),
+        "statistics": [
+            {
+                "name": "v",
+                "val_range": [0, 100],
+                "palette": ["#000000", "#ffffff"],
+                "nodata_val": nodata_val,
+            }
+        ],
+    }
+    pngs = RasterTiler(config).tiles_from_geotiffs()
+    originals = {p: np.asarray(Image.open(p)) for p in pngs}
+    assert originals
+    for p in pngs:
+        Path(p).unlink()
+
+    RasterTiler(config).webtiles_from_all_geotiffs(update_ranges=False)
+
+    for p, original in originals.items():
+        np.testing.assert_array_equal(np.asarray(Image.open(p)), original)
+
+
+def test_webtile_range_from_data_ignores_file_nodata(tmp_path):
+    tile = morecantile.Tile(8, 3, 3)
+    tiler = RasterTiler(
+        {
+            "dir_web_tiles": str(tmp_path / "web_tiles"),
+            "dir_geotiff": str(tmp_path / "geotiff"),
+            "filename_rasterization_events": str(tmp_path / "events.csv"),
+            "filename_rasters_summary": str(tmp_path / "summary.csv"),
+            "statistics": [
+                {
+                    "name": "v",
+                    "val_range": [None, None],
+                    "palette": ["#000000", "#ffffff"],
+                    "nodata_val": None,
+                }
+            ],
+        }
+    )
+    data = np.full((8, 8), NODATA)
+    data[4:, :4] = 5
+    data[4:, 4:] = 10
+    path = Path(tiler.tiles.path_from_tile(tile, "geotiff"))
+    write_tif(path, data, tiler.tiles.tms.xy_bounds(tile))
+
+    assert tiler.webtile_from_geotiff(str(path)) == tile
+
+    png = tiler.tiles.path_from_tile(tile, "web_tiles", style="v")
+    assert rgba(png, 0, 0)[3] == 0
+    assert rgba(png, 7, 0) == gray(5, 5, 10)
+    assert rgba(png, 7, 7) == gray(10, 5, 10)

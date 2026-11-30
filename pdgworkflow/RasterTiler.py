@@ -10,12 +10,20 @@ from .ConfigManager import ConfigManager
 import pdgstaging
 import pyarrow as pa
 import pyarrow.parquet as pq
+import numpy as np
+import rasterio
 from pathlib import Path
 
 from pdgraster import Raster
 from pdgraster import Palette
 from pdgraster import WebImage
-from .TifToWebTiles import TIF_EXTENSIONS, BandStyle, generate_tiles_from_tif
+from .TifToWebTiles import (
+    NODATA_SENTINEL,
+    TIF_EXTENSIONS,
+    BandStyle,
+    generate_tiles_from_tif,
+    nodata_mask,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -476,6 +484,9 @@ class RasterTiler:
         try:
             raster = Raster.from_file(geotiff_path)
             image_data = raster.data
+            # Raster.data isn't masked, so get the file's own nodata values
+            with rasterio.open(geotiff_path) as src:
+                file_nodata_vals = src.nodatavals
             tile = self.tiles.tile_from_path(geotiff_path)
 
             message = f"Creating web tile {tile} from geotiff {geotiff_path}."
@@ -500,12 +511,23 @@ class RasterTiler:
                 band_image_data = image_data[i]
                 min_val = self.config.get_min(stat=stat, z=tile.z, sub_general=True)
                 max_val = self.config.get_max(stat=stat, z=tile.z, sub_general=True)
+                # Fill in an unset range before masking adds the sentinel.
+                # The configured nodata_val stays part of the range here.
+                file_invalid = nodata_mask(band_image_data, file_nodata_vals[i])
+                valid = band_image_data[~file_invalid]
+                if min_val is None:
+                    min_val = float(valid.min()) if valid.size else 0.0
+                if max_val is None:
+                    max_val = float(valid.max()) if valid.size else 0.0
+                invalid = file_invalid | nodata_mask(band_image_data, nodata_val)
                 img = WebImage(
-                    image_data=band_image_data,
+                    image_data=np.where(
+                        invalid, NODATA_SENTINEL, band_image_data.astype("float64")
+                    ),
                     palette=palette,
                     min_val=min_val,
                     max_val=max_val,
-                    nodata_val=nodata_val,
+                    nodata_val=NODATA_SENTINEL,
                 )
                 img.save(output_path)
 

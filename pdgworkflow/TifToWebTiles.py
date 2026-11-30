@@ -33,8 +33,8 @@ TIF_EXTENSIONS = (".tif", ".tiff")
 DEFAULT_COLORS = ["#c2e699", "#78c679", "#238443", "#004529"]
 # transparent
 DEFAULT_NODATA_COLOR = "#ffffff00"
-# Value used to mark masked pixels for WebImage when a band has no
-# configured nodata value. WebImage can't detect NaN as nodata.
+# Value used to mark masked pixels for WebImage, which can't detect NaN as
+# nodata. Exactly representable in float32, so it survives conversion.
 NODATA_SENTINEL = float(np.finfo(np.float32).min)
 # Max dimension of the decimated read used to compute value ranges
 RANGE_SAMPLE_SIZE = 1024
@@ -87,6 +87,24 @@ def _band_names(dataset) -> List[str]:
     return names
 
 
+def nodata_mask(data: np.ndarray, *nodata_vals: Optional[float]) -> np.ndarray:
+    """
+    Boolean mask of pixels that are NaN, infinite, or equal to any of
+    ``nodata_vals`` (None values are ignored).
+
+    Nodata values are compared in the data's own precision, so that e.g.
+    -9999.9 matches the nearest float32 stored in a float32 raster.
+    """
+    mask = ~np.isfinite(data)
+    for val in nodata_vals:
+        if val is None:
+            continue
+        if np.issubdtype(data.dtype, np.floating):
+            val = data.dtype.type(val)
+        mask = mask | (data == val)
+    return mask
+
+
 def compute_global_range(
     tif_paths: Sequence[str], bidx: int, exclude: Optional[float] = None
 ) -> ValueRange:
@@ -117,10 +135,8 @@ def compute_global_range(
             shape = (max(1, int(src.height / scale)), max(1, int(src.width / scale)))
             data = src.read(
                 bidx, out_shape=shape, masked=True, resampling=Resampling.nearest
-            ).astype("float64")
-        data = np.ma.masked_invalid(data)
-        if exclude is not None:
-            data = np.ma.masked_equal(data, exclude)
+            )
+        data = np.ma.masked_where(nodata_mask(data.data, exclude), data)
         if data.count():
             mins.append(float(data.min()))
             maxs.append(float(data.max()))
@@ -279,20 +295,19 @@ def generate_tiles_from_tif(
                 _write_tile_tiff(tif_out, arr, invalid, tms, tile, tiff_nodata)
 
             for i, style in enumerate(styles):
-                band_invalid = invalid[i]
-                if style.nodata_val is not None:
-                    band_invalid = band_invalid | (arr.data[i] == style.nodata_val)
+                band_invalid = invalid[i] | nodata_mask(arr.data[i], style.nodata_val)
                 if band_invalid.all():
                     continue
-                fill = style.nodata_val if style.nodata_val is not None else NODATA_SENTINEL
-                band = np.where(band_invalid, fill, arr.data[i]).astype("float64")
+                band = np.where(
+                    band_invalid, NODATA_SENTINEL, arr.data[i].astype("float64")
+                )
                 lo, hi = range_for(i, z)
                 WebImage(
                     image_data=band,
                     palette=style.palette,
                     min_val=lo,
                     max_val=hi,
-                    nodata_val=fill,
+                    nodata_val=NODATA_SENTINEL,
                 ).save(web_paths[i])
                 written.append(web_paths[i])
 
