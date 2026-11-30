@@ -368,3 +368,26 @@ def test_webtile_range_from_data_ignores_file_nodata(tmp_path):
     assert rgba(png, 0, 0)[3] == 0
     assert rgba(png, 7, 0) == gray(5, 5, 10)
     assert rgba(png, 7, 7) == gray(10, 5, 10)
+
+
+def test_progress_is_logged_without_rio_tiler_warnings(tmp_path, caplog, recwarn):
+    tms = morecantile.tms.get("WGS1984Quad")
+    # Over 512 px without overviews, and z0 is below its native zoom range
+    tif = write_tif(tmp_path / "in.tif", np.ones((600, 600)), (-100, 0, -99, 1))
+    caplog.set_level(logging.INFO, logger="pdgworkflow")
+
+    generate_tiles_from_tif(
+        [tif],
+        path_manager_for(tmp_path, "WGS1984Quad"),
+        tms=tms,
+        min_z=0,
+        max_z=1,
+        styles=[BandStyle("v", GRAY)],
+    )
+
+    for z in (0, 1):
+        assert f"Zoom level {z}: wrote 1 web tiles in" in caplog.text
+    assert caplog.text.count("have no overviews") == 1
+    shown = " ".join(str(w.message) for w in recwarn)
+    assert "Overviews" not in shown
+    assert "minzoom" not in shown

@@ -10,6 +10,9 @@ per band (and z-level), not per tile, so adjacent tiles match.
 
 import logging
 import os
+import time
+import warnings
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Callable, List, Optional, Sequence, Tuple, Union
 
@@ -19,7 +22,12 @@ from morecantile import Tile, TileMatrixSet
 from rasterio.enums import Resampling
 from rasterio.transform import from_bounds
 from rasterio.warp import transform_bounds
-from rio_tiler.errors import EmptyMosaicError, PointOutsideBounds, TileOutsideBounds
+from rio_tiler.errors import (
+    EmptyMosaicError,
+    NoOverviewWarning,
+    PointOutsideBounds,
+    TileOutsideBounds,
+)
 from rio_tiler.io import Reader
 from rio_tiler.mosaic import mosaic_reader
 from rio_tiler.mosaic.methods import FirstMethod
@@ -38,6 +46,8 @@ DEFAULT_NODATA_COLOR = "#ffffff00"
 NODATA_SENTINEL = float(np.finfo(np.float32).min)
 # Max dimension of the decimated read used to compute value ranges
 RANGE_SAMPLE_SIZE = 1024
+# Seconds between progress messages within a zoom level
+PROGRESS_INTERVAL = 30
 
 ValueRange = Tuple[Optional[float], Optional[float]]
 # Returns the output path for a tile; kind is "web_tiles" or "geotiff"
@@ -149,6 +159,21 @@ def _bounds_intersect(a, b) -> bool:
     return a[0] < b[2] and a[2] > b[0] and a[1] < b[3] and a[3] > b[1]
 
 
+@contextmanager
+def _quiet_rio_tiler():
+    """
+    Hide rio-tiler's overview and zoom warnings, which are expected here:
+    files are opened once per tile, and low zooms are read directly from
+    the inputs. Missing overviews are logged once per run instead.
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", NoOverviewWarning)
+        # By message: ZoomOutsideNativeRangeWarning isn't in all rio-tiler versions
+        warnings.filterwarnings("ignore", message=r".*below the dataset minzoom")
+        yield
+
+
+@_quiet_rio_tiler()
 def generate_tiles_from_tif(
     tif_paths: Union[str, Sequence[str]],
     path_for: PathFor,
@@ -205,10 +230,13 @@ def generate_tiles_from_tif(
     band_count = None
     src_nodata = None
     band_names: List[str] = []
+    no_overviews = 0
     for path in tif_list:
         with Reader(path, tms=tms) as r:
             if r.crs is None:
                 raise ValueError(f"GeoTIFF has no CRS: {path}")
+            if min(r.dataset.width, r.dataset.height) > 512 and not r.dataset.overviews(1):
+                no_overviews += 1
             if band_count is None:
                 band_count = r.dataset.count
                 src_nodata = r.dataset.nodata
@@ -222,6 +250,12 @@ def generate_tiles_from_tif(
             asset_bounds[path] = transform_bounds(
                 r.crs, tms.rasterio_geographic_crs, *r.bounds, densify_pts=21
             )
+
+    if no_overviews:
+        logger.info(
+            f"{no_overviews} of {len(tif_list)} input GeoTIFF(s) have no overviews; "
+            "low zoom levels may be slow (gdaladdo can add them)"
+        )
 
     if styles is None:
         styles = [BandStyle(name=n) for n in band_names]
@@ -261,12 +295,28 @@ def generate_tiles_from_tif(
     written: List[str] = []
 
     for z in range(max_z, min_z - 1, -1):
-        for tile in tms.tiles(w, s, e, n, [z]):
+        # Count lazily: high zooms can have millions of tiles
+        n_tiles = sum(1 for _ in tms.tiles(w, s, e, n, [z]))
+        n_before = len(written)
+        n_existing = 0
+        start = last_report = time.monotonic()
+        logger.info(f"Zoom level {z}: checking {n_tiles} tiles")
+
+        for n_done, tile in enumerate(tms.tiles(w, s, e, n, [z])):
+            now = time.monotonic()
+            if now - last_report >= PROGRESS_INTERVAL:
+                last_report = now
+                logger.info(
+                    f"Zoom level {z}: {n_done}/{n_tiles} tiles checked "
+                    f"({now - start:.0f} s)"
+                )
+
             web_paths = [path_for(tile, "web_tiles", st.name) for st in styles]
             tif_out = path_for(tile, "geotiff", None) if save_tiff else None
             if not overwrite and all(
                 os.path.isfile(p) for p in web_paths + ([tif_out] if tif_out else [])
             ):
+                n_existing += 1
                 continue
 
             tile_bounds = tms.bounds(tile)
@@ -310,6 +360,12 @@ def generate_tiles_from_tif(
                     nodata_val=NODATA_SENTINEL,
                 ).save(web_paths[i])
                 written.append(web_paths[i])
+
+        existing = f", {n_existing} tiles skipped (already exist)" if n_existing else ""
+        logger.info(
+            f"Zoom level {z}: wrote {len(written) - n_before} web tiles{existing} "
+            f"in {time.monotonic() - start:.2f} seconds"
+        )
 
     return written
 
