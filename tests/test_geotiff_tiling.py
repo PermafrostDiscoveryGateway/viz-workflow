@@ -1,0 +1,307 @@
+"""Workflow-level tests of GeoTIFF tiling (RasterTiler.tiles_from_geotiffs).
+
+The per-tile operations it calls (tile_from_rasters, render_geotiff_tile,
+etc.) are tested in viz-raster; these tests cover what the workflow adds:
+config handling, tile selection, one color stretch across tiles, output
+paths, logging, and recoloring.
+"""
+
+import logging
+from pathlib import Path
+
+import morecantile
+import numpy as np
+import pytest
+import rasterio
+from PIL import Image
+from rasterio.transform import from_bounds
+
+from pdgraster import Palette
+from pdgworkflow import RasterTiler, WorkflowManager
+
+NODATA = -9999.0
+GRAY = Palette(["#000000", "#ffffff"], "#ffffff00")
+
+
+def write_tif(path, data, bounds, crs="EPSG:4326", nodata=NODATA):
+    data = np.asarray(data, dtype="float32")
+    if data.ndim == 2:
+        data = data[np.newaxis]
+    count, height, width = data.shape
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with rasterio.open(
+        path,
+        "w",
+        driver="GTiff",
+        height=height,
+        width=width,
+        count=count,
+        dtype="float32",
+        crs=crs,
+        transform=from_bounds(*bounds, width, height),
+        nodata=nodata,
+    ) as dst:
+        dst.write(data)
+    return str(path)
+
+
+def stat(name="v", val_range=(None, None), nodata_val=None):
+    return {
+        "name": name,
+        "val_range": list(val_range),
+        "palette": ["#000000", "#ffffff"],
+        "nodata_val": nodata_val,
+    }
+
+
+def make_tiler(tmp_path, statistics, z_range, **config):
+    return RasterTiler(
+        {
+            "dir_input": str(tmp_path / "in"),
+            "ext_input": ".tif",
+            "dir_web_tiles": str(tmp_path / "web_tiles"),
+            "dir_geotiff": str(tmp_path / "geotiff"),
+            "filename_rasterization_events": str(tmp_path / "events.csv"),
+            "filename_rasters_summary": str(tmp_path / "summary.csv"),
+            "z_range": z_range,
+            "statistics": statistics,
+            **config,
+        }
+    )
+
+
+def web_path(tiler, tile, style="v"):
+    return tiler.tiles.path_from_tile(tile, base_dir="web_tiles", style=style)
+
+
+def rgba(path, row, col):
+    return Image.open(path).convert("RGBA").getpixel((col, row))
+
+
+def gray(value, lo, hi):
+    """The color WebImage gives value with the GRAY palette and range."""
+    return tuple(int(c) for c in GRAY.rgba_list[int((value - lo) * 255 / (hi - lo))])
+
+
+def zxy(path):
+    z, x, y = path.rsplit(".", 1)[0].split("/")[-3:]
+    return int(z), int(x), int(y)
+
+
+@pytest.mark.parametrize("tms_id", ["WGS1984Quad", "WebMercatorQuad"])
+def test_writes_tiles_covering_inputs_with_path_manager(tmp_path, tms_id):
+    write_tif(tmp_path / "in" / "a.tif", np.ones((16, 16)), (-150, 60, -140, 70))
+    tiler = make_tiler(tmp_path, [stat(val_range=(0, 2))], (0, 3), tms_id=tms_id)
+    tms = tiler.tiles.tms
+
+    written = tiler.tiles_from_geotiffs()
+
+    expected = {
+        web_path(tiler, t) for t in tms.tiles(-150, 60, -140, 70, [0, 1, 2, 3])
+    }
+    assert set(written) == expected
+    for p in written:
+        assert Path(tiler.tiles.path_from_tile(zxy_tile(p), base_dir="geotiff")).exists()
+
+
+def zxy_tile(path):
+    z, x, y = zxy(path)
+    return morecantile.Tile(x, y, z)
+
+
+def test_disjoint_inputs_leave_gap_empty(tmp_path):
+    write_tif(tmp_path / "in" / "a.tif", np.ones((16, 16)), (-170, 0, -160, 10))
+    write_tif(tmp_path / "in" / "b.tif", np.ones((16, 16)) * 2, (160, 0, 170, 10))
+    tiler = make_tiler(tmp_path, [stat()], (0, 3))
+
+    written = tiler.tiles_from_geotiffs()
+
+    xs = {x for z, x, _ in map(zxy, written) if z == 3}
+    # z3 tiles are 22.5 deg wide: only the outermost columns have data
+    assert xs == {0, 15}
+
+
+def test_colors_use_one_stretch_across_tiles(tmp_path):
+    # Raster straddles the z1 tile boundary at lon -90. Left half spans
+    # 0..50 and right half 50..100, so a per-tile stretch would render 50
+    # differently on each side.
+    data = np.full((16, 32), 50, dtype="float32")
+    data[:, 0] = 0
+    data[:, -1] = 100
+    write_tif(tmp_path / "in" / "a.tif", data, (-100, 0, -80, 10))
+    tiler = make_tiler(tmp_path, [stat()], (1, 1))
+
+    tiler.tiles_from_geotiffs()
+
+    colors = set()
+    for x in (0, 1):
+        tile = morecantile.Tile(x, 0, 1)
+        with rasterio.open(tiler.tiles.path_from_tile(tile, base_dir="geotiff")) as src:
+            values = src.read(1)
+        img = np.asarray(Image.open(web_path(tiler, tile)).convert("RGBA"))
+        colors |= {tuple(c) for c in img[values == 50]}
+    assert colors == {gray(50, 0, 100)}
+
+
+def test_configured_value_range_is_used_per_z(tmp_path):
+    write_tif(tmp_path / "in" / "a.tif", np.full((8, 8), 50), (-100, 0, -95, 5))
+    statistic = stat()
+    statistic["val_range"] = [0, 200]
+    statistic["z_config"] = {"1": {"val_range": [0, 100]}}
+    tiler = make_tiler(tmp_path, [statistic], (0, 1))
+
+    written = tiler.tiles_from_geotiffs()
+
+    for p in written:
+        hi = 100 if zxy(p)[0] == 1 else 200
+        img = np.asarray(Image.open(p).convert("RGBA"))
+        assert {tuple(int(v) for v in c) for c in img[img[..., 3] > 0]} == {
+            gray(50, 0, hi)
+        }
+
+
+def test_multiband_renders_one_style_per_configured_stat(tmp_path, caplog):
+    data = np.stack([np.full((8, 8), v, dtype="float32") for v in (1, 2, 3)])
+    write_tif(tmp_path / "in" / "a.tif", data, (-100, 0, -95, 5))
+    tiler = make_tiler(tmp_path, [stat("a"), stat("b")], (0, 1))
+
+    with caplog.at_level(logging.WARNING):
+        tiler.tiles_from_geotiffs()
+
+    assert sorted(p.name for p in (tmp_path / "web_tiles").iterdir()) == ["a", "b"]
+    assert "3 band(s) but 2 style(s)" in caplog.text
+    with rasterio.open(next((tmp_path / "geotiff").rglob("*.tif"))) as src:
+        assert src.count == 3
+
+
+def test_overwrite_false_skips_existing_tiles(tmp_path):
+    write_tif(tmp_path / "in" / "a.tif", np.ones((8, 8)), (-100, 0, -95, 5))
+    tiler = make_tiler(tmp_path, [stat()], (0, 1))
+
+    assert tiler.tiles_from_geotiffs()
+    assert tiler.tiles_from_geotiffs(overwrite=False) == []
+
+
+def test_raster_tiler_finds_tif_and_tiff_inputs(tmp_path):
+    write_tif(tmp_path / "in" / "a.tif", np.ones((4, 4)), (0, 0, 1, 1))
+    write_tif(tmp_path / "in" / "sub" / "b.TIFF", np.ones((4, 4)), (1, 0, 2, 1))
+    (tmp_path / "in" / "notes.txt").write_text("x")
+    tiler = RasterTiler({"dir_input": str(tmp_path / "in")})  # ext_input=.shp
+
+    found = tiler._find_input_geotiffs()
+
+    assert [p.rsplit("/", 1)[-1] for p in found] == ["a.tif", "b.TIFF"]
+
+
+def test_run_workflow_tiles_geotiffs_and_writes_capabilities(tmp_path):
+    data = np.tile(np.linspace(0, 100, 32, dtype="float32"), (32, 1))
+    write_tif(tmp_path / "input" / "a.tif", data, (-150, 60, -140, 70))
+    manager = WorkflowManager(
+        {
+            "dir_input": str(tmp_path / "input"),
+            "ext_input": ".tif",
+            "dir_web_tiles": str(tmp_path / "web_tiles"),
+            "dir_geotiff": str(tmp_path / "geotiff"),
+            "enable_geotiff_tiling": True,
+            "enable_stager": False,
+            "enable_raster": False,
+            "enable_3dtiles": False,
+            "z_range": (0, 3),
+            "statistics": [
+                {
+                    "name": "value",
+                    "val_range": [0, 100],
+                    "palette": ["#0000ff", "#ff0000"],
+                    "nodata_val": None,
+                }
+            ],
+        }
+    )
+
+    manager.run_workflow()
+
+    pngs = list((tmp_path / "web_tiles" / "value" / "WGS1984Quad").rglob("*.png"))
+    assert {int(p.parent.parent.name) for p in pngs} == {0, 1, 2, 3}
+    assert list((tmp_path / "geotiff" / "WGS1984Quad").rglob("*.tif"))
+    capabilities = (tmp_path / "input" / "WMTSCapabilities.xml").read_text()
+    assert "value" in capabilities
+
+
+@pytest.mark.parametrize("nodata_val", [0, -9999.0, -9999.9, 0.1, -3.4e38, np.nan])
+@pytest.mark.parametrize("value_range", [(0, 10), (None, None)])
+def test_configured_nodata_val_is_transparent(tmp_path, nodata_val, value_range):
+    tile = morecantile.Tile(8, 3, 3)
+    tms = morecantile.tms.get("WGS1984Quad")
+    data = np.full((16, 16), nodata_val, dtype="float32")
+    data[8:] = 5
+    data[8:, 8:] = 10
+    write_tif(tmp_path / "in" / "a.tif", data, tms.xy_bounds(tile), nodata=None)
+    nodata = None if np.isnan(nodata_val) else nodata_val
+    tiler = make_tiler(tmp_path, [stat(val_range=value_range, nodata_val=nodata)], (3, 3))
+
+    [png] = tiler.tiles_from_geotiffs()
+
+    alpha = np.asarray(Image.open(png))[..., 3]
+    assert (alpha[:128] == 0).all()
+    assert (alpha[128:] == 255).all()
+    # With no configured range, nodata must not stretch the color scale
+    lo, hi = (0, 10) if value_range[0] is not None else (5, 10)
+    assert rgba(png, 192, 64) == gray(5, lo, hi)
+    assert rgba(png, 192, 192) == gray(10, lo, hi)
+
+
+@pytest.mark.parametrize("file_nodata", [NODATA, -9999.9, None])
+@pytest.mark.parametrize("nodata_val", [None, 0, 0.1])
+def test_rerendering_geotiff_tiles_reproduces_web_tiles(
+    tmp_path, file_nodata, nodata_val
+):
+    data = np.tile(np.linspace(1, 100, 64, dtype="float32"), (64, 1))
+    data[:20, :20] = np.nan if file_nodata is None else file_nodata
+    if nodata_val is not None:
+        data[40:, 40:] = nodata_val
+    write_tif(tmp_path / "in" / "a.tif", data, (-150, 60, -140, 70), nodata=file_nodata)
+    statistics = [stat(val_range=(0, 100), nodata_val=nodata_val)]
+    pngs = make_tiler(tmp_path, statistics, (0, 4)).tiles_from_geotiffs()
+    originals = {p: np.asarray(Image.open(p)) for p in pngs}
+    assert originals
+    for p in pngs:
+        Path(p).unlink()
+
+    make_tiler(tmp_path, statistics, (0, 4)).webtiles_from_all_geotiffs(
+        update_ranges=False
+    )
+
+    for p, original in originals.items():
+        np.testing.assert_array_equal(np.asarray(Image.open(p)), original)
+
+
+def test_webtile_range_from_data_ignores_file_nodata(tmp_path):
+    tile = morecantile.Tile(8, 3, 3)
+    tiler = make_tiler(tmp_path, [stat()], (0, 3))
+    data = np.full((8, 8), NODATA)
+    data[4:, :4] = 5
+    data[4:, 4:] = 10
+    path = Path(tiler.tiles.path_from_tile(tile, "geotiff"))
+    write_tif(path, data, tiler.tiles.tms.xy_bounds(tile))
+
+    assert tiler.webtile_from_geotiff(str(path)) == tile
+
+    png = web_path(tiler, tile)
+    assert rgba(png, 0, 0)[3] == 0
+    assert rgba(png, 7, 0) == gray(5, 5, 10)
+    assert rgba(png, 7, 7) == gray(10, 5, 10)
+
+
+def test_progress_is_logged_without_rio_tiler_warnings(tmp_path, caplog, recwarn):
+    # Over 512 px without overviews, and z0 is below its native zoom range
+    write_tif(tmp_path / "in" / "a.tif", np.ones((600, 600)), (-100, 0, -99, 1))
+    caplog.set_level(logging.INFO, logger="pdgworkflow")
+
+    make_tiler(tmp_path, [stat()], (0, 1)).tiles_from_geotiffs()
+
+    for z in (0, 1):
+        assert f"Zoom level {z}: wrote 1 web tiles in" in caplog.text
+    assert caplog.text.count("have no overviews") == 1
+    shown = " ".join(str(w.message) for w in recwarn)
+    assert "Overviews" not in shown
+    assert "minzoom" not in shown
