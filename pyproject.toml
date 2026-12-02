@@ -30,8 +30,8 @@ dependencies = [
     "morecantile",
     "rasterio",
     "pdgraster @ git+https://github.com/PermafrostDiscoveryGateway/viz-raster.git@feature_tiff_tiling",
-    "pdgstaging @ git+https://github.com/PermafrostDiscoveryGateway/viz-staging.git@feat-modularity-staging-clean",
-    "pdg3dtiles @ git+https://github.com/PermafrostDiscoveryGateway/viz-3dtiles.git@feat-modularity-3dtiles-clean",
+    "pdgstaging @ git+https://github.com/PermafrostDiscoveryGateway/viz-staging.git@develop",
+    "pdg3dtiles @ git+https://github.com/PermafrostDiscoveryGateway/viz-3dtiles.git@develop",
     "py3dtiles>=12.1.1",
 ]
 
