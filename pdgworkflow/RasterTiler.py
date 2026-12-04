@@ -912,9 +912,9 @@ class RasterTiler:
                         overwrite=overwrite,
                     )
                 if tif is None:
-                    # No data here (now): remove web tiles left by earlier runs
-                    for web_path in web_paths:
-                        Path(web_path).unlink(missing_ok=True)
+                    # No data here (now): remove outputs left by earlier runs
+                    for old_path in web_paths + [tif_out]:
+                        Path(old_path).unlink(missing_ok=True)
                     continue
 
                 for i, web_path in enumerate(web_paths):
@@ -939,8 +939,65 @@ class RasterTiler:
                 f"in {time.monotonic() - start:.2f} seconds"
             )
 
+        self._save_geotiff_tiling_ranges(stats, value_range)
         logger.info(f"Finished GeoTIFF tiling: {len(written)} web tiles written")
         return written
+
+    def _save_geotiff_tiling_ranges(self, stats, value_range):
+        """
+        Record the value range used for each stat and z level in the
+        rasters summary, so that re-rendering the web tiles from the tile
+        GeoTIFFs (``webtiles_from_geotiffs`` with ``update_ranges=True``)
+        uses the same colors. Rows have the same columns as the per-tile
+        rows that rasterization writes, with no tile or path.
+        """
+        summary_path = self.config.get("filename_rasters_summary")
+        if summary_path is None:
+            return
+        rows = []
+        for z in range(self.config.get_min_z(), self.config.get_max_z() + 1):
+            for i, stat in enumerate(stats):
+                lo, hi = value_range(i, z)
+                if lo is None or hi is None:
+                    continue  # the band has no valid data
+                rows.append(
+                    {
+                        "stat": stat,
+                        "bounds": None,
+                        "min": lo,
+                        "max": hi,
+                        "mean": None,
+                        "median": None,
+                        "std": None,
+                        "var": None,
+                        "sum": None,
+                        "path": None,
+                        "tile": None,
+                        "z": z,
+                    }
+                )
+        if rows:
+            self.__append_to_csv(summary_path, pd.DataFrame(rows))
+
+    def geotiff_tiling_styles(self, tif_paths=None):
+        """
+        The web tile styles that ``tiles_from_geotiffs`` renders: the
+        names of the configured statistics, one per band of the inputs.
+
+        Parameters
+        ----------
+        tif_paths : str, list of str, dict or None
+            The input GeoTIFFs, as for ``tiles_from_geotiffs``.
+
+        Returns
+        -------
+        list of str
+            Style names, in band order.
+        """
+        paths = self._find_input_geotiffs(tif_paths)
+        with rasterio.open(paths[0]) as src:
+            band_count = src.count
+        return self.config.get_stat_names()[:band_count]
 
     def _find_input_geotiffs(self, tif_paths=None):
         """

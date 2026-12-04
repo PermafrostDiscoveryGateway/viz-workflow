@@ -201,6 +201,24 @@ def test_rerun_removes_tiles_that_no_longer_have_data(tmp_path):
     assert not Path(tiler.tiles.path_from_tile(tile_b, base_dir="geotiff")).exists()
 
 
+def test_rerun_removes_tiles_whose_input_was_removed(tmp_path):
+    write_tif(tmp_path / "in" / "a.tif", np.ones((8, 8)), (-170, 50, -160, 60))
+    b = write_tif(tmp_path / "in" / "b.tif", np.ones((8, 8)), (-100, 50, -90, 60))
+    write_tif(tmp_path / "in" / "c.tif", np.ones((8, 8)), (-30, 50, -20, 60))
+    tiler = make_tiler(tmp_path, [stat(val_range=(0, 2))], (3, 3))
+    [tile_b] = tiler.tiles.tms.tiles(-100, 50, -90, 60, [3])
+    tif_b = Path(tiler.tiles.path_from_tile(tile_b, base_dir="geotiff"))
+    tiler.tiles_from_geotiffs()
+    assert Path(web_path(tiler, tile_b)).exists() and tif_b.exists()
+
+    # b's tile is still inside the area of the remaining inputs
+    Path(b).unlink()
+    tiler.tiles_from_geotiffs(overwrite=True)
+
+    assert not Path(web_path(tiler, tile_b)).exists()
+    assert not tif_b.exists()
+
+
 def test_tile_geotiffs_use_nan_nodata(tmp_path):
     write_tif(tmp_path / "in" / "a.tif", np.ones((8, 8)), (-100, 0, -95, 5))
     tiler = make_tiler(tmp_path, [stat()], (0, 0))
@@ -231,6 +249,7 @@ def test_run_workflow_tiles_geotiffs_and_writes_capabilities(tmp_path):
             "ext_input": ".tif",
             "dir_web_tiles": str(tmp_path / "web_tiles"),
             "dir_geotiff": str(tmp_path / "geotiff"),
+            "filename_rasters_summary": str(tmp_path / "summary.csv"),
             "enable_geotiff_tiling": True,
             "enable_stager": False,
             "enable_raster": False,
@@ -238,11 +257,13 @@ def test_run_workflow_tiles_geotiffs_and_writes_capabilities(tmp_path):
             "z_range": (0, 3),
             "statistics": [
                 {
-                    "name": "value",
+                    "name": name,
                     "val_range": [0, 100],
                     "palette": ["#0000ff", "#ff0000"],
                     "nodata_val": None,
                 }
+                # The input has 1 band, so only "value" is rendered
+                for name in ["value", "unused_a", "unused_b"]
             ],
         }
     )
@@ -253,7 +274,9 @@ def test_run_workflow_tiles_geotiffs_and_writes_capabilities(tmp_path):
     assert {int(p.parent.parent.name) for p in pngs} == {0, 1, 2, 3}
     assert list((tmp_path / "geotiff" / "WGS1984Quad").rglob("*.tif"))
     capabilities = (tmp_path / "input" / "WMTSCapabilities.xml").read_text()
-    assert "value" in capabilities
+    assert "value(.png)" in capabilities
+    assert "(.tif)" in capabilities
+    assert "unused" not in capabilities
 
 
 @pytest.mark.parametrize("nodata_val", [0, -9999.0, -9999.9, 0.1, -3.4e38, np.nan])
@@ -282,25 +305,27 @@ def test_configured_nodata_val_is_transparent(tmp_path, nodata_val, value_range)
 
 
 @pytest.mark.parametrize("file_nodata", [NODATA, -9999.9, None])
-@pytest.mark.parametrize("nodata_val", [None, 0, 0.1])
+@pytest.mark.parametrize("nodata_val", [None, 0, 0.1, -9999])
+@pytest.mark.parametrize("val_range", [(0, 100), (None, None), (20, None), (None, 80)])
 def test_rerendering_geotiff_tiles_reproduces_web_tiles(
-    tmp_path, file_nodata, nodata_val
+    tmp_path, file_nodata, nodata_val, val_range
 ):
     data = np.tile(np.linspace(1, 100, 64, dtype="float32"), (64, 1))
     data[:20, :20] = np.nan if file_nodata is None else file_nodata
     if nodata_val is not None:
         data[40:, 40:] = nodata_val
     write_tif(tmp_path / "in" / "a.tif", data, (-150, 60, -140, 70), nodata=file_nodata)
-    statistics = [stat(val_range=(0, 100), nodata_val=nodata_val)]
-    pngs = make_tiler(tmp_path, statistics, (0, 4)).tiles_from_geotiffs()
+    statistics = [stat(val_range=val_range, nodata_val=nodata_val)]
+    config = {"filename_config": str(tmp_path / "config.json")}
+    pngs = make_tiler(tmp_path, statistics, (0, 4), **config).tiles_from_geotiffs()
     originals = {p: np.asarray(Image.open(p)) for p in pngs}
     assert originals
     for p in pngs:
         Path(p).unlink()
 
-    make_tiler(tmp_path, statistics, (0, 4)).webtiles_from_all_geotiffs(
-        update_ranges=False
-    )
+    # With the default update_ranges=True, unset ends of val_range come from
+    # the ranges that tiles_from_geotiffs saved, not from each tile
+    make_tiler(tmp_path, statistics, (0, 4), **config).webtiles_from_all_geotiffs()
 
     for p, original in originals.items():
         np.testing.assert_array_equal(np.asarray(Image.open(p)), original)

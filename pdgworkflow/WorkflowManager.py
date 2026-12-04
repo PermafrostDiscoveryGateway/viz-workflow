@@ -648,8 +648,9 @@ class WorkflowManager:
                 url_postfix=dir_staged,
             )
 
-        # Add Raster .tif layer
-        if self.config.is_raster_enabled():
+        # Add Raster .tif layer (also written by GeoTIFF tiling)
+        geotiff_tiling = self.config.is_geotiff_tiling_enabled()
+        if self.config.is_raster_enabled() or geotiff_tiling:
             ext = ".tif"
             dir_geotiff = paths["base_dirs"]["geotiff"]["path"]
             generator.add_layer(
@@ -660,8 +661,13 @@ class WorkflowManager:
             )
 
         # Add Web Tiles layers (png)
-        if self.config.is_web_tiles_enabled():
+        if self.config.is_web_tiles_enabled() or geotiff_tiling:
             stats_names = self.config.get_stat_names()
+            if geotiff_tiling and not self.config.is_raster_enabled():
+                # Only the styles that GeoTIFF tiling rendered (one per band)
+                if not self.raster_tiler:
+                    self.raster_tiler = self.init_raster_tiler()
+                stats_names = self.raster_tiler.geotiff_tiling_styles()
             ext = self.config.get("ext_web_tiles")
             for layer_name in stats_names:
                 dir_web_tiles = paths["base_dirs"]["web_tiles"]["path"]

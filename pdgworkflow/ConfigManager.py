@@ -1109,6 +1109,8 @@ class ConfigManager:
             if val_range is None or overwrite:
                 val_range = stat_config["val_range"] = [None, None]
             return val_range
+        # z_config keys are strings, as in JSON and as get_value_range expects
+        z = str(z)
         z_config = stat_config.get("z_config")
         if z_config is None:
             z_config = stat_config["z_config"] = {}
@@ -1532,9 +1534,13 @@ class ConfigManager:
         """
         for stat, zs in new_ranges.items():
             for z, val_range in zs.items():
-                if self.min_missing(stat, z, True):
+                # Check both ends first: setting one creates a z-level range
+                # that would hide a general value for the other
+                min_missing = self.min_missing(stat, z, True)
+                max_missing = self.max_missing(stat, z, True)
+                if min_missing:
                     self.set_min(val_range[0], stat, z)
-                if self.max_missing(stat, z, True):
+                if max_missing:
                     self.set_max(val_range[1], stat, z)
 
         if save_config:

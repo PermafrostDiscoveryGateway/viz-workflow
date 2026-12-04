@@ -50,3 +50,15 @@ def test_3d_leaf_z_uses_existing_tiles_configuration():
         StagedTo3DConverter(ConfigManager({"z_coord": 0})).get_3dtiles_z_coord()
         == ConfigManager({}).get_max_z()
     )
+
+
+def test_update_ranges_can_be_read_back_per_z():
+    from pdgworkflow.ConfigManager import ConfigManager
+
+    config = ConfigManager({"statistics": [{"name": "v", "val_range": [None, 5]}]})
+    config.update_ranges({"v": {0: (1.0, 100.0)}}, save_config=False)
+
+    assert config.get_min(stat="v", z=0, sub_general=True) == 1.0
+    assert config.get_value_range(stat="v", z=0) == [1.0, None]
+    # the configured general max is kept, not replaced by the data's max
+    assert config.get_max(stat="v", z=0, sub_general=True) == 5
