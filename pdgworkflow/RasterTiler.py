@@ -23,7 +23,7 @@ from pdgraster import (
     render_geotiff_tile,
     tile_from_rasters,
 )
-from pdgraster.geotiff_tiles import NODATA_SENTINEL, nodata_mask
+from pdgraster.geotiff_tiles import nodata_mask
 
 logger = logging.getLogger(__name__)
 
@@ -515,7 +515,7 @@ class RasterTiler:
                 band_image_data = image_data[i]
                 min_val = self.config.get_min(stat=stat, z=tile.z, sub_general=True)
                 max_val = self.config.get_max(stat=stat, z=tile.z, sub_general=True)
-                # Fill in an unset range before masking adds the sentinel.
+                # Fill in an unset range before masking with NaN.
                 # The configured nodata_val stays part of the range here.
                 file_invalid = nodata_mask(band_image_data, file_nodata_vals[i])
                 valid = band_image_data[~file_invalid]
@@ -524,14 +524,14 @@ class RasterTiler:
                 if max_val is None:
                     max_val = float(valid.max()) if valid.size else 0.0
                 invalid = file_invalid | nodata_mask(band_image_data, nodata_val)
+                # WebImage gives NaN pixels the nodata color
                 img = WebImage(
                     image_data=np.where(
-                        invalid, NODATA_SENTINEL, band_image_data.astype("float64")
+                        invalid, np.nan, band_image_data.astype("float64")
                     ),
                     palette=palette,
                     min_val=min_val,
                     max_val=max_val,
-                    nodata_val=NODATA_SENTINEL,
                 )
                 img.save(output_path)
 

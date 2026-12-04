@@ -348,7 +348,8 @@ def test_webtile_range_from_data_ignores_file_nodata(tmp_path):
     assert rgba(png, 7, 7) == gray(10, 5, 10)
 
 
-def test_progress_is_logged_without_rio_tiler_warnings(tmp_path, caplog, recwarn):
+def test_progress_is_logged(tmp_path, caplog):
+    # rio-tiler warnings are hidden by pdgraster (tested there)
     # Over 512 px without overviews, and z0 is below its native zoom range
     write_tif(tmp_path / "in" / "a.tif", np.ones((600, 600)), (-100, 0, -99, 1))
     caplog.set_level(logging.INFO, logger="pdgworkflow")
@@ -358,9 +359,6 @@ def test_progress_is_logged_without_rio_tiler_warnings(tmp_path, caplog, recwarn
     for z in (0, 1):
         assert f"Zoom level {z}: wrote 1 web tiles in" in caplog.text
     assert caplog.text.count("have no overviews") == 1
-    shown = " ".join(str(w.message) for w in recwarn)
-    assert "Overviews" not in shown
-    assert "minzoom" not in shown
 
 
 def test_input_crossing_antimeridian_is_tiled_on_both_sides(tmp_path):
