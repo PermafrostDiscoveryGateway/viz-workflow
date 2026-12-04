@@ -1,4 +1,3 @@
-import math
 import time
 import uuid
 import logging
@@ -864,14 +863,8 @@ class RasterTiler:
                 hi = dhi if hi is None else hi
             return lo, hi
 
-        # The same output nodata value for every tile
-        tile_nodata = sources[0]["nodata"]
-        tile_nodata = math.nan if tile_nodata is None else tile_nodata
         source_bounds = [s["bounds"] for s in sources]
-        w = min(b[0] for b in source_bounds)
-        s_ = min(b[1] for b in source_bounds)
-        e = max(b[2] for b in source_bounds)
-        n = max(b[3] for b in source_bounds)
+        w, s_, e, n = _union_bounds(source_bounds)
         written = []
 
         for z in range(self.config.get_max_z(), self.config.get_min_z() - 1, -1):
@@ -908,19 +901,20 @@ class RasterTiler:
                     for p, b in zip(paths, source_bounds)
                     if _bounds_intersect(b, tile_bounds)
                 ]
-                if not assets:
-                    continue
-
-                tif = tile_from_rasters(
-                    assets,
-                    tif_out,
-                    bounds=tms.xy_bounds(tile),
-                    crs=tms.rasterio_crs,
-                    shape=shape,
-                    nodata=tile_nodata,
-                    overwrite=overwrite,
-                )
+                tif = None
+                if assets:
+                    tif = tile_from_rasters(
+                        assets,
+                        tif_out,
+                        bounds=tms.xy_bounds(tile),
+                        crs=tms.rasterio_crs,
+                        shape=shape,
+                        overwrite=overwrite,
+                    )
                 if tif is None:
+                    # No data here (now): remove web tiles left by earlier runs
+                    for web_path in web_paths:
+                        Path(web_path).unlink(missing_ok=True)
                     continue
 
                 for i, web_path in enumerate(web_paths):
@@ -1279,6 +1273,44 @@ class RasterTiler:
         return tiles_created
 
 
+def _split_antimeridian(box):
+    """Split a lon/lat box with west > east (crossing 180°) into two boxes."""
+    w, s, e, n = box
+    if w > e:
+        return [(w, s, 180.0, n), (-180.0, s, e, n)]
+    return [tuple(box)]
+
+
 def _bounds_intersect(a, b):
-    """Whether two (west, south, east, north) boxes overlap."""
-    return a[0] < b[2] and a[2] > b[0] and a[1] < b[3] and a[3] > b[1]
+    """Whether two (west, south, east, north) lon/lat boxes overlap.
+
+    Either box may cross the antimeridian (west > east).
+    """
+    return any(
+        p[0] < q[2] and p[2] > q[0] and p[1] < q[3] and p[3] > q[1]
+        for p in _split_antimeridian(a)
+        for q in _split_antimeridian(b)
+    )
+
+
+def _union_bounds(boxes):
+    """Smallest lon/lat box covering all boxes, as (west, south, east, north).
+
+    Boxes may cross the antimeridian (west > east). The result crosses it
+    too (west > east) when that covers the boxes with a narrower box, e.g.
+    for data spanning Alaska and Chukotka.
+    """
+    parts = [p for box in boxes for p in _split_antimeridian(box)]
+    south = min(p[1] for p in parts)
+    north = max(p[3] for p in parts)
+    west, east = min(p[0] for p in parts), max(p[2] for p in parts)
+    # The same, with longitudes in [0, 360] so that 180° isn't an edge;
+    # only possible when no box spans 0°
+    if any(p[0] < 0 < p[2] for p in parts):
+        return west, south, east, north
+    west360 = min(p[0] + 360 if p[0] < 0 else p[0] for p in parts)
+    east360 = max(p[2] + 360 if p[2] <= 0 else p[2] for p in parts)
+    if east360 - west360 < east - west:
+        west = west360 - 360 if west360 > 180 else west360
+        east = east360 - 360 if east360 > 180 else east360
+    return west, south, east, north

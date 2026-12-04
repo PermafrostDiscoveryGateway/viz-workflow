@@ -96,12 +96,12 @@ def test_writes_tiles_covering_inputs_with_path_manager(tmp_path, tms_id):
 
     written = tiler.tiles_from_geotiffs()
 
-    expected = {
-        web_path(tiler, t) for t in tms.tiles(-150, 60, -140, 70, [0, 1, 2, 3])
-    }
+    expected = {web_path(tiler, t) for t in tms.tiles(-150, 60, -140, 70, [0, 1, 2, 3])}
     assert set(written) == expected
     for p in written:
-        assert Path(tiler.tiles.path_from_tile(zxy_tile(p), base_dir="geotiff")).exists()
+        assert Path(
+            tiler.tiles.path_from_tile(zxy_tile(p), base_dir="geotiff")
+        ).exists()
 
 
 def zxy_tile(path):
@@ -182,6 +182,35 @@ def test_overwrite_false_skips_existing_tiles(tmp_path):
     assert tiler.tiles_from_geotiffs(overwrite=False) == []
 
 
+def test_rerun_removes_tiles_that_no_longer_have_data(tmp_path):
+    a = write_tif(tmp_path / "in" / "a.tif", np.ones((8, 8)), (-170, 50, -160, 60))
+    b = write_tif(tmp_path / "in" / "b.tif", np.ones((8, 8)), (100, 50, 110, 60))
+    tiler = make_tiler(tmp_path, [stat(val_range=(0, 2))], (3, 3))
+    tms = tiler.tiles.tms
+    [tile_a] = tms.tiles(-170, 50, -160, 60, [3])
+    [tile_b] = tms.tiles(100, 50, 110, 60, [3])
+    tiler.tiles_from_geotiffs()
+    assert Path(web_path(tiler, tile_b)).exists()
+
+    # b now has no valid data
+    write_tif(Path(b), np.full((8, 8), NODATA), (100, 50, 110, 60))
+    tiler.tiles_from_geotiffs(overwrite=True)
+
+    assert Path(web_path(tiler, tile_a)).exists() and Path(a).exists()
+    assert not Path(web_path(tiler, tile_b)).exists()
+    assert not Path(tiler.tiles.path_from_tile(tile_b, base_dir="geotiff")).exists()
+
+
+def test_tile_geotiffs_use_nan_nodata(tmp_path):
+    write_tif(tmp_path / "in" / "a.tif", np.ones((8, 8)), (-100, 0, -95, 5))
+    tiler = make_tiler(tmp_path, [stat()], (0, 0))
+
+    tiler.tiles_from_geotiffs()
+
+    with rasterio.open(next((tmp_path / "geotiff").rglob("*.tif"))) as src:
+        assert np.isnan(src.nodata)
+
+
 def test_raster_tiler_finds_tif_and_tiff_inputs(tmp_path):
     write_tif(tmp_path / "in" / "a.tif", np.ones((4, 4)), (0, 0, 1, 1))
     write_tif(tmp_path / "in" / "sub" / "b.TIFF", np.ones((4, 4)), (1, 0, 2, 1))
@@ -237,7 +266,9 @@ def test_configured_nodata_val_is_transparent(tmp_path, nodata_val, value_range)
     data[8:, 8:] = 10
     write_tif(tmp_path / "in" / "a.tif", data, tms.xy_bounds(tile), nodata=None)
     nodata = None if np.isnan(nodata_val) else nodata_val
-    tiler = make_tiler(tmp_path, [stat(val_range=value_range, nodata_val=nodata)], (3, 3))
+    tiler = make_tiler(
+        tmp_path, [stat(val_range=value_range, nodata_val=nodata)], (3, 3)
+    )
 
     [png] = tiler.tiles_from_geotiffs()
 
@@ -305,3 +336,48 @@ def test_progress_is_logged_without_rio_tiler_warnings(tmp_path, caplog, recwarn
     shown = " ".join(str(w.message) for w in recwarn)
     assert "Overviews" not in shown
     assert "minzoom" not in shown
+
+
+def test_input_crossing_antimeridian_is_tiled_on_both_sides(tmp_path):
+    # Alaska Albers, spanning about 175°E to 168°W
+    write_tif(
+        tmp_path / "in" / "ak.tif",
+        np.ones((50, 50)),
+        (-1_600_000, 600_000, -900_000, 1_600_000),
+        crs="EPSG:3338",
+    )
+    tiler = make_tiler(tmp_path, [stat(val_range=(0, 2))], (3, 3))
+
+    written = tiler.tiles_from_geotiffs()
+
+    xs = {zxy(p)[1] for p in written}
+    assert xs == {0, 15}  # both sides of 180°, nothing in between
+
+
+@pytest.mark.parametrize(
+    "boxes, expected",
+    [
+        ([(-10, 0, 10, 5)], (-10, 0, 10, 5)),
+        # narrower across the Pacific than across 0°
+        ([(-150, 0, -140, 5), (100, 10, 110, 20)], (100, 0, -140, 20)),
+        ([(-150, 0, -140, 5), (-30, 10, 10, 20)], (-150, 0, 10, 20)),
+        ([(-10, 0, 0, 5), (0, 0, 10, 5)], (-10, 0, 10, 5)),
+        ([(170, 50, -160, 75)], (170, 50, -160, 75)),
+        ([(170, 50, -160, 75), (-170, 40, -150, 60)], (170, 40, -150, 75)),
+        ([(160, 0, 175, 5), (-175, 0, -160, 5)], (160, 0, -160, 5)),
+        ([(-180, 77, 180, 90)], (-180, 77, 180, 90)),
+    ],
+)
+def test_union_bounds(boxes, expected):
+    from pdgworkflow.RasterTiler import _union_bounds
+
+    assert _union_bounds(boxes) == pytest.approx(expected)
+
+
+def test_bounds_intersect_across_antimeridian():
+    from pdgworkflow.RasterTiler import _bounds_intersect
+
+    crossing = (170, 50, -160, 75)
+    assert _bounds_intersect(crossing, (-180, 45, -135, 90))
+    assert _bounds_intersect(crossing, (135, 45, 180, 90))
+    assert not _bounds_intersect(crossing, (0, 45, 45, 90))
