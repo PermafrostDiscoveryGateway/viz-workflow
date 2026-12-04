@@ -395,6 +395,16 @@ class ConfigManager:
             Whether to create parent tiles for web tiles by resampling
             child tiles. Parent tiles provide lower resolution versions
             for pyramid tiling. Defaults to True.
+        - enable_geotiff_tiling : bool
+            Whether to tile the GeoTIFFs (PNG web tiles plus per-tile GeoTIFFs)
+            found in ``dir_input`` (with extension ``ext_input``, e.g.
+            ".tif"), skipping staging and rasterization. Band *i* of the
+            input is rendered as ``statistics[i]``: its name is the web
+            tile style, and its palette, val_range (including z_config)
+            and nodata_val are applied. Unset val_range ends are filled
+            with the min/max across all inputs, so colors are consistent
+            across tiles. Pixels masked or equal to the GeoTIFF's nodata
+            value are transparent. Defaults to False.
 
     Example config:
     ---------------
@@ -536,6 +546,7 @@ class ConfigManager:
         "enable_raster_parents": True,
         "enable_web_tiles_parents": True,
         "generate_wmtsCapabilities": True,
+        "enable_geotiff_tiling": False,
     }
 
     tiling_scheme_map = {
@@ -1098,6 +1109,8 @@ class ConfigManager:
             if val_range is None or overwrite:
                 val_range = stat_config["val_range"] = [None, None]
             return val_range
+        # z_config keys are strings, as in JSON and as get_value_range expects
+        z = str(z)
         z_config = stat_config.get("z_config")
         if z_config is None:
             z_config = stat_config["z_config"] = {}
@@ -1521,9 +1534,13 @@ class ConfigManager:
         """
         for stat, zs in new_ranges.items():
             for z, val_range in zs.items():
-                if self.min_missing(stat, z, True):
+                # Check both ends first: setting one creates a z-level range
+                # that would hide a general value for the other
+                min_missing = self.min_missing(stat, z, True)
+                max_missing = self.max_missing(stat, z, True)
+                if min_missing:
                     self.set_min(val_range[0], stat, z)
-                if self.max_missing(stat, z, True):
+                if max_missing:
                     self.set_max(val_range[1], stat, z)
 
         if save_config:
@@ -1660,6 +1677,18 @@ class ConfigManager:
     
     def is_h3_enabled(self) -> bool:
      return bool(self.get("enable_h3"))
+
+    def is_geotiff_tiling_enabled(self) -> bool:
+        """
+        Check if web tiles should be generated directly from existing
+        GeoTIFFs in ``dir_input`` (skipping staging and rasterization).
+
+        Returns
+        -------
+        bool
+            Whether GeoTIFF tiling is enabled.
+        """
+        return bool(self.get("enable_geotiff_tiling"))
 
     @staticmethod
     def to_hex(color_str):
