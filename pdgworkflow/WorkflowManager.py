@@ -635,6 +635,7 @@ class WorkflowManager:
             )
         except ValueError as e:
             logger.error("Failed to initialize WMTSCapabilitiesGenerator: %s", e)
+            raise
 
         # Add Staged layer
         if self.config.is_stager_enabled():
@@ -663,7 +664,7 @@ class WorkflowManager:
         # Add Web Tiles layers (png)
         if self.config.is_web_tiles_enabled() or geotiff_tiling:
             stats_names = self.config.get_stat_names()
-            if geotiff_tiling and not self.config.is_raster_enabled():
+            if geotiff_tiling:
                 # Only the styles that GeoTIFF tiling rendered (one per band)
                 if not self.raster_tiler:
                     self.raster_tiler = self.init_raster_tiler()

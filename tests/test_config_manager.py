@@ -1,3 +1,5 @@
+import pytest
+
 from pdgworkflow import ConfigManager, StagedTo3DConverter, WorkflowManager
 
 
@@ -52,13 +54,65 @@ def test_3d_leaf_z_uses_existing_tiles_configuration():
     )
 
 
-def test_update_ranges_can_be_read_back_per_z():
+@pytest.mark.parametrize(
+    "val_range, z_range, data_range, expected",
+    [
+        # configured ends are kept; unset ends come from the data
+        ([None, 100], None, (5, 500), (5, 100)),
+        ([0, None], None, (-5, 50), (0, 50)),
+        ([None, None], None, (5, 500), (5, 500)),
+        ([1, 2], None, (5, 500), (1, 2)),
+        # a z level's ends win over the general ones, end by end
+        ([None, 100], [10, None], (5, 500), (10, 100)),
+        ([0, 100], [None, 50], None, (0, 50)),
+    ],
+)
+def test_resolve_value_range(val_range, z_range, data_range, expected):
+    stat = {"name": "v", "val_range": val_range}
+    if z_range is not None:
+        stat["z_config"] = {"0": {"val_range": z_range}}
+    config = ConfigManager({"statistics": [stat]})
+
+    assert config.resolve_value_range("v", 0, data_range) == expected
+    # nothing is written to the config
+    assert config.get_value_range("v") == val_range
+
+
+@pytest.mark.parametrize(
+    "stat, data_range",
+    [
+        # the data is all below the configured min
+        ({"val_range": [-20, None]}, (-30, -25)),
+        # a z level's min and the general max don't fit together
+        ({"val_range": [None, 10], "z_config": {"0": {"val_range": [50, None]}}}, None),
+        # an unset end and no data range
+        ({"val_range": [None, 100]}, None),
+        ({"val_range": [None, None]}, (None, None)),
+    ],
+)
+def test_resolve_value_range_raises_without_a_usable_range(stat, data_range):
+    config = ConfigManager({"statistics": [{"name": "v", **stat}]})
+
+    with pytest.raises(ValueError):
+        config.resolve_value_range("v", 0, data_range)
+
+
+def test_geotiff_tiling_turns_off_vector_steps():
     from pdgworkflow.ConfigManager import ConfigManager
 
-    config = ConfigManager({"statistics": [{"name": "v", "val_range": [None, 5]}]})
-    config.update_ranges({"v": {0: (1.0, 100.0)}}, save_config=False)
+    vector = ConfigManager({})
+    assert vector.is_stager_enabled()
+    assert vector.is_raster_enabled()
+    assert vector.is_3dtiles_enabled()
 
-    assert config.get_min(stat="v", z=0, sub_general=True) == 1.0
-    assert config.get_value_range(stat="v", z=0) == [1.0, None]
-    # the configured general max is kept, not replaced by the data's max
-    assert config.get_max(stat="v", z=0, sub_general=True) == 5
+    geotiff = ConfigManager(
+        {
+            "enable_geotiff_tiling": True,
+            "enable_stager": True,
+            "enable_raster": True,
+            "enable_3dtiles": True,
+        }
+    )
+    assert not geotiff.is_stager_enabled()
+    assert not geotiff.is_raster_enabled()
+    assert not geotiff.is_3dtiles_enabled()

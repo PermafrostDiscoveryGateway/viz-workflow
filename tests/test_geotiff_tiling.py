@@ -6,6 +6,7 @@ config handling, tile selection, one color stretch across tiles, output
 paths, logging, and recoloring.
 """
 
+import json
 import logging
 from pathlib import Path
 
@@ -240,7 +241,7 @@ def test_raster_tiler_finds_tif_and_tiff_inputs(tmp_path):
     assert [p.rsplit("/", 1)[-1] for p in found] == ["a.tif", "b.TIFF"]
 
 
-def test_run_workflow_tiles_geotiffs_and_writes_capabilities(tmp_path):
+def test_run_workflow_tiles_geotiffs_and_writes_capabilities(tmp_path, monkeypatch):
     data = np.tile(np.linspace(0, 100, 32, dtype="float32"), (32, 1))
     write_tif(tmp_path / "input" / "a.tif", data, (-150, 60, -140, 70))
     manager = WorkflowManager(
@@ -251,9 +252,10 @@ def test_run_workflow_tiles_geotiffs_and_writes_capabilities(tmp_path):
             "dir_geotiff": str(tmp_path / "geotiff"),
             "filename_rasters_summary": str(tmp_path / "summary.csv"),
             "enable_geotiff_tiling": True,
-            "enable_stager": False,
-            "enable_raster": False,
-            "enable_3dtiles": False,
+            # Ignored: staging, rasterization and 3D tiles are for vectors
+            "enable_stager": True,
+            "enable_raster": True,
+            "enable_3dtiles": True,
             "z_range": (0, 3),
             "statistics": [
                 {
@@ -267,6 +269,13 @@ def test_run_workflow_tiles_geotiffs_and_writes_capabilities(tmp_path):
             ],
         }
     )
+
+    def not_for_geotiffs(*args, **kwargs):
+        raise AssertionError("must not run with GeoTIFF tiling")
+
+    monkeypatch.setattr(manager, "run_staging", not_for_geotiffs)
+    monkeypatch.setattr(manager, "run_rasterization", not_for_geotiffs)
+    monkeypatch.setattr(manager, "run_3d_tiling", not_for_geotiffs)
 
     manager.run_workflow()
 
@@ -331,21 +340,41 @@ def test_rerendering_geotiff_tiles_reproduces_web_tiles(
         np.testing.assert_array_equal(np.asarray(Image.open(p)), original)
 
 
-def test_webtile_range_from_data_ignores_file_nodata(tmp_path):
+def test_webtile_without_a_range_raises(tmp_path):
+    # val_range is unset and no data ranges were loaded
     tile = morecantile.Tile(8, 3, 3)
-    tiler = make_tiler(tmp_path, [stat()], (0, 3))
-    data = np.full((8, 8), NODATA)
-    data[4:, :4] = 5
-    data[4:, 4:] = 10
+    tiler = make_tiler(tmp_path, [stat(val_range=(None, None))], (0, 3))
     path = Path(tiler.tiles.path_from_tile(tile, "geotiff"))
-    write_tif(path, data, tiler.tiles.tms.xy_bounds(tile))
+    write_tif(path, np.ones((8, 8)), tiler.tiles.tms.xy_bounds(tile))
 
-    assert tiler.webtile_from_geotiff(str(path)) == tile
+    with pytest.raises(ValueError, match="No value range"):
+        tiler.webtile_from_geotiff(str(path))
+    assert not Path(web_path(tiler, tile)).exists()
 
-    png = web_path(tiler, tile)
-    assert rgba(png, 0, 0)[3] == 0
-    assert rgba(png, 7, 0) == gray(5, 5, 10)
-    assert rgba(png, 7, 7) == gray(10, 5, 10)
+
+def test_band_without_valid_data_does_not_abort_tiling(tmp_path, caplog):
+    data = np.ones((2, 8, 8))
+    data[1] = NODATA  # band 2 has no valid pixels
+    write_tif(tmp_path / "in" / "a.tif", data, (-100, 0, -95, 5))
+    tiler = make_tiler(tmp_path, [stat("a"), stat("b")], (0, 1))
+
+    pngs = tiler.tiles_from_geotiffs()
+
+    assert len(pngs) == 2
+    assert all("/a/" in p for p in pngs)
+    assert tiler.geotiff_tiling_styles() == ["a"]
+    assert "Band 2 (b) has no valid data" in caplog.text
+
+
+def test_band_without_valid_data_still_checks_its_configured_range(tmp_path):
+    data = np.ones((2, 8, 8))
+    data[1] = NODATA
+    write_tif(tmp_path / "in" / "a.tif", data, (-100, 0, -95, 5))
+    statistics = [stat("a"), stat("b", val_range=(10, 0))]
+    tiler = make_tiler(tmp_path, statistics, (0, 1))
+
+    with pytest.raises(ValueError, match="min"):
+        tiler.tiles_from_geotiffs()
 
 
 def test_progress_is_logged(tmp_path, caplog):
@@ -404,3 +433,122 @@ def test_bounds_intersect_across_antimeridian():
     assert _bounds_intersect(crossing, (-180, 45, -135, 90))
     assert _bounds_intersect(crossing, (135, 45, 180, 90))
     assert not _bounds_intersect(crossing, (0, 45, 45, 90))
+
+
+def test_non_square_tile_size_is_width_by_height(tmp_path):
+    write_tif(tmp_path / "in" / "a.tif", np.ones((8, 8)), (-100, 0, -95, 5))
+    tiler = make_tiler(tmp_path, [stat()], (0, 0), tile_size=(512, 256))
+
+    [png] = tiler.tiles_from_geotiffs()
+
+    assert Image.open(png).size == (512, 256)
+    with rasterio.open(next((tmp_path / "geotiff").rglob("*.tif"))) as src:
+        assert (src.width, src.height) == (512, 256)
+
+
+def test_range_past_all_data_raises_before_tiling(tmp_path):
+    # [-20, null] with every value below -20
+    write_tif(tmp_path / "in" / "a.tif", np.full((8, 8), -25), (-100, 0, -95, 5))
+    tiler = make_tiler(tmp_path, [stat(val_range=(-20, None))], (0, 1))
+
+    with pytest.raises(ValueError, match="min"):
+        tiler.tiles_from_geotiffs()
+    assert not (tmp_path / "web_tiles").exists()
+
+
+def test_nodata_val_in_first_input_does_not_hide_second(tmp_path):
+    bounds = (-100, 0, -95, 5)
+    write_tif(tmp_path / "in" / "a.tif", np.full((8, 8), -9999.0), bounds, nodata=None)
+    write_tif(tmp_path / "in" / "b.tif", np.full((8, 8), 2.0), bounds, nodata=None)
+    tiler = make_tiler(tmp_path, [stat(val_range=(0, 2), nodata_val=-9999)], (5, 5))
+
+    pngs = tiler.tiles_from_geotiffs()
+
+    assert pngs
+    for png in pngs:  # b's value shows, not a transparent hole from a's -9999
+        colors = {c for _, c in Image.open(png).convert("RGBA").getcolors()}
+        assert gray(2, 0, 2) in colors
+        assert colors <= {gray(2, 0, 2), (255, 255, 255, 0)}
+
+
+def test_saved_ranges_are_replaced_on_rerun(tmp_path):
+    src = tmp_path / "in" / "a.tif"
+    write_tif(src, np.full((8, 8), 50.0), (-100, 0, -95, 5))
+    statistics = [stat()]
+    make_tiler(tmp_path, statistics, (0, 1)).tiles_from_geotiffs()
+    write_tif(src, np.full((8, 8), 10.0), (-100, 0, -95, 5))
+    tiler = make_tiler(tmp_path, statistics, (0, 1))
+
+    tiler.tiles_from_geotiffs(overwrite=True)
+
+    assert tiler.get_z_ranges() == {"v": {0: (10.0, 10.0), 1: (10.0, 10.0)}}
+
+
+def test_summary_records_the_data_range_not_the_configured_one(tmp_path):
+    data = np.tile(np.linspace(0, 500, 8), (8, 1))
+    write_tif(tmp_path / "in" / "a.tif", data, (-100, 0, -95, 5))
+    tiler = make_tiler(tmp_path, [stat(val_range=(None, 100))], (0, 1))
+
+    tiler.tiles_from_geotiffs()
+
+    assert tiler.get_z_ranges() == {"v": {0: (0.0, 500.0), 1: (0.0, 500.0)}}
+
+
+def test_capabilities_list_styles_of_the_tiled_files(tmp_path):
+    # dir_input also has an unrelated 3-band GeoTIFF that isn't tiled
+    write_tif(tmp_path / "input" / "other.tif", np.ones((3, 8, 8)), (0, 0, 5, 5))
+    tif = write_tif(tmp_path / "tiled" / "a.tif", np.ones((8, 8)), (-100, 0, -95, 5))
+    manager = WorkflowManager(
+        {
+            "dir_input": str(tmp_path / "input"),
+            "ext_input": ".tif",
+            "dir_web_tiles": str(tmp_path / "web_tiles"),
+            "dir_geotiff": str(tmp_path / "geotiff"),
+            "filename_rasters_summary": str(tmp_path / "summary.csv"),
+            "enable_geotiff_tiling": True,
+            "z_range": (0, 1),
+            "statistics": [stat("first"), stat("second"), stat("third")],
+        }
+    )
+
+    manager.run_geotiff_tiling(tif_paths=[tif])
+    manager.generate_wmts_capabilities()
+
+    capabilities = (tmp_path / "input" / "WMTSCapabilities.xml").read_text()
+    assert "first(.png)" in capabilities
+    assert "second" not in capabilities and "third" not in capabilities
+
+
+def test_geotiff_tiling_needs_statistics(tmp_path):
+    write_tif(tmp_path / "in" / "a.tif", np.ones((8, 8)), (-100, 0, -95, 5))
+    tiler = RasterTiler(
+        {
+            "dir_input": str(tmp_path / "in"),
+            "dir_web_tiles": str(tmp_path / "web_tiles"),
+            "dir_geotiff": str(tmp_path / "geotiff"),
+        }
+    )
+
+    with pytest.raises(ValueError, match="statistics"):
+        tiler.tiles_from_geotiffs()
+    assert not (tmp_path / "web_tiles").exists()
+
+
+def test_loaded_data_ranges_reach_workers_and_keep_configured_ends(tmp_path):
+    data = np.tile(np.linspace(0, 500, 8), (8, 1))
+    write_tif(tmp_path / "in" / "a.tif", data, (-100, 0, -95, 5))
+    statistics = [stat(val_range=(None, 100))]
+    make_tiler(tmp_path, statistics, (0, 1)).tiles_from_geotiffs()
+    tiler = make_tiler(tmp_path, statistics, (0, 1))
+
+    # as when web tiles are made one z level at a time
+    tiler.update_ranges()
+    tiler.update_ranges()
+    # a worker gets the config dict, as in utilities/viz_workflow.py
+    worker = RasterTiler(json.loads(json.dumps(tiler.config.config)))
+
+    for z in (0, 1):
+        data_range = worker.config.get("data_ranges")["v"][str(z)]
+        assert data_range == [0.0, 500.0]
+        assert worker.config.resolve_value_range("v", z, data_range) == (0.0, 100)
+    assert worker.config.get_value_range("v") == [None, 100]
