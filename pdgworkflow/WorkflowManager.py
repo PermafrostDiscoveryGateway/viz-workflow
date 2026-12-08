@@ -551,6 +551,25 @@ class WorkflowManager:
 
         return self.cesium_3d_tiler.staged_to_3dtile(path)
 
+    def run_geotiff_tiling(self, tif_paths=None) -> bool:
+        """
+        Tile input GeoTIFFs into web tiles and per-tile GeoTIFFs (by default, the
+        files in ``dir_input`` with extension ``ext_input``), skipping
+        staging and rasterization. See
+        ``RasterTiler.tiles_from_geotiffs``.
+
+        Args:
+            tif_paths: Optional files, directory, or {"path", "ext"} dict
+                to tile instead of ``dir_input``.
+
+        Returns:
+            True when tiling finishes.
+        """
+        if not self.raster_tiler:
+            self.raster_tiler = self.init_raster_tiler()
+        self.raster_tiler.tiles_from_geotiffs(tif_paths)
+        return True
+
     def parent_3d_tiles(self, tiles, bv_limit=None) -> None:
         """
         Get the parent directories of all 3D tiles.
@@ -616,6 +635,7 @@ class WorkflowManager:
             )
         except ValueError as e:
             logger.error("Failed to initialize WMTSCapabilitiesGenerator: %s", e)
+            raise
 
         # Add Staged layer
         if self.config.is_stager_enabled():
@@ -629,8 +649,9 @@ class WorkflowManager:
                 url_postfix=dir_staged,
             )
 
-        # Add Raster .tif layer
-        if self.config.is_raster_enabled():
+        # Add Raster .tif layer (also written by GeoTIFF tiling)
+        geotiff_tiling = self.config.is_geotiff_tiling_enabled()
+        if self.config.is_raster_enabled() or geotiff_tiling:
             ext = ".tif"
             dir_geotiff = paths["base_dirs"]["geotiff"]["path"]
             generator.add_layer(
@@ -641,8 +662,13 @@ class WorkflowManager:
             )
 
         # Add Web Tiles layers (png)
-        if self.config.is_web_tiles_enabled():
+        if self.config.is_web_tiles_enabled() or geotiff_tiling:
             stats_names = self.config.get_stat_names()
+            if geotiff_tiling:
+                # Only the styles that GeoTIFF tiling rendered (one per band)
+                if not self.raster_tiler:
+                    self.raster_tiler = self.init_raster_tiler()
+                stats_names = self.raster_tiler.geotiff_tiling_styles()
             ext = self.config.get("ext_web_tiles")
             for layer_name in stats_names:
                 dir_web_tiles = paths["base_dirs"]["web_tiles"]["path"]
@@ -694,10 +720,15 @@ class WorkflowManager:
             logger.info("3D tiles enabled, starting 3D tile generation...")
             self.run_3d_tiling()
 
+        if self.config.is_geotiff_tiling_enabled():
+            logger.info("GeoTIFF tiling enabled, tiling input GeoTIFFs...")
+            self.run_geotiff_tiling()
+
         if self.config.is_generate_wmtsCapabilities_enabled() and (
             self.config.is_stager_enabled()
             or self.config.is_raster_enabled()
             or self.config.is_web_tiles_enabled()
+            or self.config.is_geotiff_tiling_enabled()
         ):
             logger.info("Generating WMTSCapabilities.xml ")
             self.generate_wmts_capabilities()

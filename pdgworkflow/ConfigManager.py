@@ -395,6 +395,19 @@ class ConfigManager:
             Whether to create parent tiles for web tiles by resampling
             child tiles. Parent tiles provide lower resolution versions
             for pyramid tiling. Defaults to True.
+        - enable_geotiff_tiling : bool
+            Whether to tile the GeoTIFFs (PNG web tiles plus per-tile GeoTIFFs)
+            found in ``dir_input`` (with extension ``ext_input``, e.g.
+            ".tif"). Staging, rasterization and 3D tiles (which work on
+            vectors) are always skipped when this is set, whatever
+            enable_stager, enable_raster and enable_3dtiles say. Band *i* of the
+            input is rendered as ``statistics[i]``: its name is the web
+            tile style, and its palette, val_range (including z_config)
+            and nodata_val are applied. Unset val_range ends are filled
+            with the min/max across all inputs, so colors are consistent
+            across tiles. Pixels masked or equal to the GeoTIFF's nodata
+            value or nodata_val are transparent, and don't hide data in
+            other inputs where inputs overlap. Defaults to False.
 
     Example config:
     ---------------
@@ -536,6 +549,7 @@ class ConfigManager:
         "enable_raster_parents": True,
         "enable_web_tiles_parents": True,
         "generate_wmtsCapabilities": True,
+        "enable_geotiff_tiling": False,
     }
 
     tiling_scheme_map = {
@@ -1098,6 +1112,8 @@ class ConfigManager:
             if val_range is None or overwrite:
                 val_range = stat_config["val_range"] = [None, None]
             return val_range
+        # z_config keys are strings, as in JSON and as get_value_range expects
+        z = str(z)
         z_config = stat_config.get("z_config")
         if z_config is None:
             z_config = stat_config["z_config"] = {}
@@ -1172,6 +1188,76 @@ class ConfigManager:
             max_val = self.get_value_range(stat, None)[1]
         return max_val
 
+    def configured_value_range(self, stat, z):
+        """
+        Get the (min, max) configured for a statistic at a z level: each
+        end from ``z_config`` for the z level, or else from ``val_range``.
+
+        Parameters
+        ----------
+        stat : str
+            The statistic name.
+        z : int
+            The z level.
+
+        Returns
+        -------
+        tuple
+            (min, max); an end is None if neither sets it.
+        """
+        z_range = self.get_value_range(stat, z) or [None, None]
+        general = self.get_value_range(stat) or [None, None]
+        lo = z_range[0] if z_range[0] is not None else general[0]
+        hi = z_range[1] if z_range[1] is not None else general[1]
+        return lo, hi
+
+    def resolve_value_range(self, stat, z, data_range=None):
+        """
+        Get the (min, max) to color a statistic at a z level with.
+
+        Each end is, in order of preference: the end configured for the z
+        level (``z_config``), the end configured for the statistic
+        (``val_range``), or the end of ``data_range``. Configured ends are
+        never changed.
+
+        Parameters
+        ----------
+        stat : str
+            The statistic name.
+        z : int
+            The z level.
+        data_range : tuple, optional
+            The (min, max) of the data, used for ends that aren't
+            configured.
+
+        Returns
+        -------
+        tuple
+            (min, max).
+
+        Raises
+        ------
+        ValueError
+            If an end is neither configured nor given by ``data_range``,
+            or if the min is greater than the max.
+        """
+        lo, hi = self.configured_value_range(stat, z)
+        dlo, dhi = data_range if data_range is not None else (None, None)
+        lo = dlo if lo is None else lo
+        hi = dhi if hi is None else hi
+        if lo is None or hi is None:
+            raise ValueError(
+                f"No value range for {stat} at z {z}: got ({lo}, {hi}) from "
+                "val_range, z_config and the data range; set val_range, or "
+                "load the data ranges (update_ranges) first"
+            )
+        if lo > hi:
+            raise ValueError(
+                f"Value range for {stat} at z {z} has min ({lo}) > max ({hi}); "
+                "check val_range and z_config, or give both ends"
+            )
+        return lo, hi
+
     def set_min(self, value, stat=None, z=None):
         """
         Set the minimum value for a statistic at a particular z level. If
@@ -1211,62 +1297,6 @@ class ConfigManager:
         # will return it
         value_range = self.create_value_range(stat, z)
         value_range[1] = value
-
-    def max_missing(self, stat, z, sub_general=False):
-        """
-        Whether the maximum value for a statistic at a particular z level
-        is missing. A maximum value is missing if no value is set for the
-        given z-level and statistic. If sub_general is True, then the
-        maximum value is missing only if there is also not a maximum value
-        set for the statistic (independently of the z-level).
-
-        Parameters
-        ----------
-        stat : str
-            The statistic name.
-        z : int
-            The z level.
-        sub_general : bool
-            When the max for the given z-level doesn't exist, whether or
-            not substituting with the general max for that stat is allowed.
-
-        Returns
-        -------
-        bool
-            Whether the maximum value is missing.
-        """
-        value_range = self.get_value_range(stat, z, sub_general)
-        if value_range is None:
-            return True
-        return value_range[1] is None
-
-    def min_missing(self, stat, z, sub_general=False):
-        """
-        Whether the minimum value for a statistic at a particular z level
-        is missing. A minimum value is missing if no value is set for the
-        given z-level and statistic. If sub_general is True, then the
-        minimum value is missing only if there is also not a minimum value
-        set for the statistic (independently of the z-level).
-
-        Parameters
-        ----------
-        stat : str
-            The statistic name.
-        z : int
-            The z level.
-        sub_general : bool
-            When the min for the given z-level doesn't exist, whether or
-            not substituting with the general min for that stat is allowed.
-
-        Returns
-        -------
-        bool
-            Whether the minimum value is missing.
-        """
-        value_range = self.get_value_range(stat, z, sub_general)
-        if value_range is None:
-            return True
-        return value_range[0] is None
 
     def get_raster_config(self):
         """
@@ -1498,37 +1528,6 @@ class ConfigManager:
         else:
             return path
 
-    def update_ranges(self, new_ranges, save_config=True):
-        """
-        Update the value ranges for the statistics, only if there is a min
-        or max missing for a given z-level. A min or max is deemed to be
-        missing if there is not one set for the stat-z-level combination,
-        and there is not a general value set for the stat (independently of
-        z).
-
-        Parameters
-        ----------
-        new_ranges : dict
-            A dict of new value ranges for z-level within each statistic.
-            Example:
-                {
-                    'polygon_count': {
-                        '0': (0.8, None), '1': (0, 5),
-                } ...
-
-        save_config : bool
-            Whether to save the updated config to the config file.
-        """
-        for stat, zs in new_ranges.items():
-            for z, val_range in zs.items():
-                if self.min_missing(stat, z, True):
-                    self.set_min(val_range[0], stat, z)
-                if self.max_missing(stat, z, True):
-                    self.set_max(val_range[1], stat, z)
-
-        if save_config:
-            self.write(updated=True)
-
     def list_updates(self):
         """
         Compare what has changed between the original config and the
@@ -1584,13 +1583,17 @@ class ConfigManager:
 
     def is_raster_enabled(self):
         """
-        Check if raster processing (GeoTIFF generation) is enabled.
+        Check if raster processing (GeoTIFF generation) is enabled. It is
+        always disabled when GeoTIFF tiling is enabled, since
+        rasterization works on staged vectors.
 
         Returns
         -------
         bool
             Whether raster processing is enabled.
         """
+        if self.is_geotiff_tiling_enabled():
+            return False
         return self.get("enable_raster")
 
     def is_web_tiles_enabled(self):
@@ -1606,24 +1609,32 @@ class ConfigManager:
 
     def is_stager_enabled(self):
         """
-        Check if staging operations (vector tiling) are enabled.
+        Check if staging operations (vector tiling) are enabled. They are
+        always disabled when GeoTIFF tiling is enabled, since staging works
+        on vector inputs.
 
         Returns
         -------
         bool
             Whether staging operations are enabled.
         """
+        if self.is_geotiff_tiling_enabled():
+            return False
         return self.get("enable_stager")
 
     def is_3dtiles_enabled(self):
         """
-        Check if 3D tiles generation is enabled.
+        Check if 3D tiles generation is enabled. It is always disabled when
+        GeoTIFF tiling is enabled, since 3D tiles are made from staged
+        vectors.
 
         Returns
         -------
         bool
             Whether 3D tiles generation is enabled.
         """
+        if self.is_geotiff_tiling_enabled():
+            return False
         return self.get("enable_3dtiles")
 
     def is_raster_parents_enabled(self):
@@ -1660,6 +1671,18 @@ class ConfigManager:
     
     def is_h3_enabled(self) -> bool:
      return bool(self.get("enable_h3"))
+
+    def is_geotiff_tiling_enabled(self) -> bool:
+        """
+        Check if web tiles should be generated directly from existing
+        GeoTIFFs in ``dir_input`` (skipping staging and rasterization).
+
+        Returns
+        -------
+        bool
+            Whether GeoTIFF tiling is enabled.
+        """
+        return bool(self.get("enable_geotiff_tiling"))
 
     @staticmethod
     def to_hex(color_str):
