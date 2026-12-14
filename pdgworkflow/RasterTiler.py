@@ -1,6 +1,7 @@
 import time
 import uuid
 import logging
+import math
 import os
 
 import geopandas as gpd
@@ -10,12 +11,26 @@ from .ConfigManager import ConfigManager
 import pdgstaging
 import pyarrow as pa
 import pyarrow.parquet as pq
+import numpy as np
+import rasterio
+from pathlib import Path
 
 from pdgraster import Raster
 from pdgraster import Palette
 from pdgraster import WebImage
+from pdgraster import (
+    calculate_source_ranges,
+    describe_sources,
+    render_geotiff_tile,
+    tile_from_rasters,
+)
+from pdgraster.geotiff_tiles import nodata_mask
 
 logger = logging.getLogger(__name__)
+
+TIF_EXTENSIONS = (".tif", ".tiff")
+# Seconds between progress messages within a zoom level of GeoTIFF tiling
+PROGRESS_INTERVAL = 30
 
 
 class RasterTiler:
@@ -370,7 +385,8 @@ class RasterTiler:
             raster = Raster.from_rasters(
                 rasters=children,
                 resampling_methods=self.config.get_resampling_methods(),
-                shape=self.config.get("tile_size"),
+                # tile_size is (width, height); shape is (height, width)
+                shape=tuple(self.config.get("tile_size"))[::-1],
                 bounds=bounds,
             )
             raster.write(out_path)
@@ -395,9 +411,9 @@ class RasterTiler:
         Parameters
         ----------
         update_ranges : bool
-            If True, the minimum and maximum values for each z-level in the
-            config will be updated using the geotiff data that has already
-            been processed with this Tiler.
+            If True, first load the min and max of the GeoTIFF data per
+            z level from the rasters summary (``update_ranges``), for the
+            value range ends the config doesn't set.
 
         overwrite : bool
             Optional, defaults to True. If set to False, then if there is
@@ -419,9 +435,9 @@ class RasterTiler:
             A list of paths to geotiffs. Paths must follow the convention
             configured for the tilePathManager.
         update_ranges : bool
-            If True, the minimum and maximum values for each z-level in
-            the config will be updated using the geotiff data that
-            has already been processed with this Tiler.
+            If True, first load the min and max of the GeoTIFF data per
+            z level from the rasters summary (``update_ranges``), for the
+            value range ends the config doesn't set.
         overwrite : bool
             Optional, defaults to True. If set to False, then if there is
             an existing image tile at the output path for the that tile,
@@ -461,8 +477,14 @@ class RasterTiler:
 
         Returns
         -------
-        tile : morecantile.Tile or None
-            The tile that was created or None if an error occurred.
+        tile : morecantile.Tile
+            The tile that was created.
+
+        Raises
+        ------
+        ValueError
+            If a stat has no value range for the tile's z level: neither
+            configured (val_range, z_config) nor loaded by update_ranges.
         """
 
         # We will make a set of tiles for each band/stat in the geotiff so we
@@ -470,11 +492,15 @@ class RasterTiler:
         stats = self.config.get_stat_names()
         palettes = self.palettes
         nodata_vals = self.config.get_nodata_vals()
+        data_ranges = self.config.get("data_ranges") or {}
+        tile = self.tiles.tile_from_path(geotiff_path)
 
         try:
             raster = Raster.from_file(geotiff_path)
             image_data = raster.data
-            tile = self.tiles.tile_from_path(geotiff_path)
+            # Raster.data isn't masked, so get the file's own nodata values
+            with rasterio.open(geotiff_path) as src:
+                file_nodata_vals = src.nodatavals
 
             message = f"Creating web tile {tile} from geotiff {geotiff_path}."
             # id = self.__start_tracking(
@@ -496,29 +522,38 @@ class RasterTiler:
                 palette = palettes[i]
                 nodata_val = nodata_vals[i]
                 band_image_data = image_data[i]
-                min_val = self.config.get_min(stat=stat, z=tile.z, sub_general=True)
-                max_val = self.config.get_max(stat=stat, z=tile.z, sub_general=True)
+                file_invalid = nodata_mask(band_image_data, file_nodata_vals[i])
+                # Unset ends come from the data ranges loaded by update_ranges
+                data_range = data_ranges.get(stat, {}).get(str(tile.z))
+                min_val, max_val = self.config.resolve_value_range(
+                    stat, tile.z, data_range
+                )
+                invalid = file_invalid | nodata_mask(band_image_data, nodata_val)
+                # WebImage gives NaN pixels the nodata color
                 img = WebImage(
-                    image_data=band_image_data,
+                    image_data=np.where(
+                        invalid, np.nan, band_image_data.astype("float64")
+                    ),
                     palette=palette,
                     min_val=min_val,
                     max_val=max_val,
-                    nodata_val=nodata_val,
                 )
                 img.save(output_path)
 
             message = f"Done creating web tile {tile}"
-            self.__end_tracking(id, raster=raster, tile=tile, message=message)
+            self.__end_tracking(raster=raster, tile=tile, message=message)
 
             del raster
             del image_data
             return tile
 
         except Exception as e:
-            message = f"Error creating web tile for tile {tile} from "
-            f"geotiff {geotiff_path}."
-            self.__end_tracking(id, tile=tile, error=e, message=message)
-            return None
+            message = (
+                f"Error creating web tile for tile {tile} from "
+                f"geotiff {geotiff_path}."
+            )
+            self.__end_tracking(tile=tile, error=e, message=message)
+            raise
 
     def get_z_ranges(self):
         """
@@ -550,14 +585,26 @@ class RasterTiler:
 
     def update_ranges(self):
         """
-        Get the min and max values that exist in the GeoTIFF data that has
-        been created by this tiler so far. Update the config with the new
-        ranges, if any are missing from the config. The min & max are found
-        by searching the raster summary table for the minimum and maximum
-        values within z levels.
+        Load the min and max values of the GeoTIFF data created so far, per
+        statistic and z level, from the rasters summary table. Web tiles
+        use them for the value range ends that the config doesn't set (see
+        ``ConfigManager.resolve_value_range``). They are stored in the
+        config under ``data_ranges`` (``{stat: {str(z): [min, max]}}``),
+        separate from the configured ``val_range``, so a config dict handed
+        to workers carries them.
         """
-        new_ranges = self.get_z_ranges()
-        self.config.update_ranges(new_ranges)
+        summary_path = self.config.get("filename_rasters_summary")
+        ranges = {}
+        if summary_path is not None and os.path.isfile(summary_path):
+            for stat, z_ranges in self.get_z_ranges().items():
+                ranges[stat] = {
+                    str(z): [float(lo), float(hi)]
+                    for z, (lo, hi) in z_ranges.items()
+                    # NaN when every summary row at this z is NaN; leave
+                    # those to each tile's own range
+                    if not (math.isnan(lo) or math.isnan(hi))
+                }
+        self.config.config["data_ranges"] = ranges
 
     def get_errors(self):
         """
@@ -757,6 +804,301 @@ class RasterTiler:
             )
             del df
             gc.collect()
+
+    def tiles_from_geotiffs(self, tif_paths=None, overwrite=None):
+        """
+        Create web tiles (and per-tile GeoTIFFs) directly from existing
+        GeoTIFFs, skipping staging and rasterization.
+
+        Works tile by tile, from max_z down to min_z, calling the
+        pdgraster operations for each tile: ``tile_from_rasters`` reads the
+        tile (all bands) from the inputs and writes it as one GeoTIFF, then
+        ``render_geotiff_tile`` renders band *i* to a PNG using the
+        config's ``statistics[i]`` (name → web tile style, plus its
+        palette, val_range and nodata_val). Unset ends of a val_range are
+        filled once per band with the min/max across all inputs
+        (``calculate_source_ranges``), so colors are consistent between
+        tiles. Outputs are written with the TilePathManager, so they use
+        the same layout as the rest of the workflow.
+
+        Parameters
+        ----------
+        tif_paths : str, list of str, dict or None
+            The GeoTIFFs to tile. None (default) searches ``dir_input``
+            for files with extension ``ext_input`` (falls back to
+            .tif/.tiff when ``ext_input`` isn't a GeoTIFF extension). A
+            directory string is searched for .tif/.tiff files. A dict
+            with ``path`` and optional ``ext`` keys is searched like
+            ``dir_input``.
+        overwrite : bool or None
+            Whether to regenerate tiles that already exist. Defaults to
+            the config's ``overwrite`` value.
+
+        Returns
+        -------
+        list of str
+            Paths of the web tiles that were written.
+
+        Raises
+        ------
+        ValueError
+            If the config doesn't give ``statistics``.
+        """
+        if "statistics" not in self.config.input_config:
+            # The defaults describe vector summaries (polygon_count, with 0
+            # as nodata), which would silently mis-style GeoTIFF bands
+            raise ValueError(
+                "GeoTIFF tiling needs 'statistics' in the config: one entry "
+                "(name, palette, val_range, nodata_val) per band of the inputs"
+            )
+        paths = self._find_input_geotiffs(tif_paths)
+        if overwrite is None:
+            overwrite = bool(self.config.get("overwrite"))
+        tms = self.tiles.tms
+        tile_size = self.config.get("tile_size") or (256, 256)
+        # tile_size is (width, height); shape is (height, width)
+        shape = (int(tile_size[1]), int(tile_size[0]))
+
+        logger.info(f"Tiling {len(paths)} input GeoTIFF(s)")
+        sources = describe_sources(paths, crs=tms.rasterio_geographic_crs)
+        no_overviews = sum(not s["has_overviews"] for s in sources)
+        if no_overviews:
+            logger.info(
+                f"{no_overviews} of {len(paths)} input GeoTIFF(s) have no overviews; "
+                "low zoom levels may be slow (gdaladdo can add them)"
+            )
+
+        stats = self.config.get_stat_names()
+        nodata_vals = self.config.get_nodata_vals()
+        band_count = sources[0]["count"]
+        if len(stats) != band_count:
+            logger.warning(
+                f"Inputs have {band_count} band(s) but {len(stats)} style(s) were "
+                f"given; rendering the first {min(band_count, len(stats))}."
+            )
+        stats = stats[:band_count]
+        # The configured nodata_val of each band, masked in every input
+        # before overlapping inputs are combined
+        source_nodata = (nodata_vals + [None] * band_count)[:band_count]
+
+        # Unset ends of each band's value range come from the data across
+        # all inputs, so every tile uses the same stretch. Resolve every
+        # range before tiling so a bad val_range/z_config fails up front.
+        data_ranges = calculate_source_ranges(
+            paths,
+            bands=list(range(1, len(stats) + 1)),
+            nodata_vals=source_nodata[: len(stats)],
+        )
+        z_levels = range(self.config.get_min_z(), self.config.get_max_z() + 1)
+        # A band with no valid data (in the sampled inputs) and an end left
+        # unset has no range to render with: skip it rather than stop
+        bands = []
+        for i, stat in enumerate(stats):
+            if data_ranges[i] == (None, None) and any(
+                None in self.config.configured_value_range(stat, z) for z in z_levels
+            ):
+                logger.warning(
+                    f"Band {i + 1} ({stat}) has no valid data in the inputs and "
+                    "its val_range doesn't give both ends; no web tiles are "
+                    "made for it"
+                )
+                continue
+            bands.append(i)
+        self._geotiff_tiling_styles = [stats[i] for i in bands]
+        value_ranges = {
+            (i, z): self.config.resolve_value_range(stats[i], z, data_ranges[i])
+            for i in bands
+            for z in z_levels
+        }
+
+        source_bounds = [s["bounds"] for s in sources]
+        w, s_, e, n = _union_bounds(source_bounds)
+        written = []
+
+        for z in range(self.config.get_max_z(), self.config.get_min_z() - 1, -1):
+            # Count lazily: high zooms can have millions of tiles
+            n_tiles = sum(1 for _ in tms.tiles(w, s_, e, n, [z]))
+            n_before = len(written)
+            n_existing = 0
+            start = last_report = time.monotonic()
+            logger.info(f"Zoom level {z}: checking {n_tiles} tiles")
+
+            for n_done, tile in enumerate(tms.tiles(w, s_, e, n, [z])):
+                now = time.monotonic()
+                if now - last_report >= PROGRESS_INTERVAL:
+                    last_report = now
+                    logger.info(
+                        f"Zoom level {z}: {n_done}/{n_tiles} tiles checked "
+                        f"({now - start:.0f} s)"
+                    )
+
+                web_paths = {
+                    i: self.tiles.path_from_tile(
+                        tile, base_dir="web_tiles", style=stats[i]
+                    )
+                    for i in bands
+                }
+                tif_out = self.tiles.path_from_tile(tile, base_dir="geotiff")
+                if not overwrite and all(
+                    os.path.isfile(p) for p in [*web_paths.values(), tif_out]
+                ):
+                    n_existing += 1
+                    continue
+
+                tile_bounds = tms.bounds(tile)
+                assets = [
+                    p
+                    for p, b in zip(paths, source_bounds)
+                    if _bounds_intersect(b, tile_bounds)
+                ]
+                tif = None
+                if assets:
+                    tif = tile_from_rasters(
+                        assets,
+                        tif_out,
+                        bounds=tms.xy_bounds(tile),
+                        crs=tms.rasterio_crs,
+                        shape=shape,
+                        source_nodata=source_nodata,
+                        overwrite=overwrite,
+                    )
+                if tif is None:
+                    # No data here (now): remove outputs left by earlier runs
+                    for old_path in [*web_paths.values(), tif_out]:
+                        Path(old_path).unlink(missing_ok=True)
+                    continue
+
+                for i, web_path in web_paths.items():
+                    existed = os.path.isfile(web_path)
+                    png = render_geotiff_tile(
+                        tif,
+                        web_path,
+                        band=i + 1,
+                        value_range=value_ranges[i, z],
+                        palette=self.palettes[i],
+                        nodata=nodata_vals[i],
+                        overwrite=overwrite,
+                    )
+                    if png is not None and (overwrite or not existed):
+                        written.append(web_path)
+
+            existing = (
+                f", {n_existing} tiles skipped (already exist)" if n_existing else ""
+            )
+            logger.info(
+                f"Zoom level {z}: wrote {len(written) - n_before} web tiles{existing} "
+                f"in {time.monotonic() - start:.2f} seconds"
+            )
+
+        self._save_geotiff_tiling_ranges(stats, data_ranges)
+        logger.info(f"Finished GeoTIFF tiling: {len(written)} web tiles written")
+        return written
+
+    def _save_geotiff_tiling_ranges(self, stats, data_ranges):
+        """
+        Record the data range of each stat (band) across the inputs, for
+        every z level, in the rasters summary, so that re-rendering the web
+        tiles from the tile GeoTIFFs (``webtiles_from_geotiffs`` with
+        ``update_ranges=True``) uses the same stretch. Rows have the same
+        columns as the per-tile rows that rasterization writes, with no
+        tile or path.
+        """
+        summary_path = self.config.get("filename_rasters_summary")
+        if summary_path is None:
+            return
+        rows = []
+        for z in range(self.config.get_min_z(), self.config.get_max_z() + 1):
+            for i, stat in enumerate(stats):
+                lo, hi = data_ranges[i]
+                if lo is None:
+                    continue  # the band has no valid data
+                rows.append(
+                    {
+                        "stat": stat,
+                        "bounds": None,
+                        "min": lo,
+                        "max": hi,
+                        "mean": None,
+                        "median": None,
+                        "std": None,
+                        "var": None,
+                        "sum": None,
+                        "path": None,
+                        "tile": None,
+                        "z": z,
+                    }
+                )
+        # Replace the rows of earlier GeoTIFF tiling runs (no tile or path)
+        # rather than adding to them, so that old ranges don't widen new ones
+        if os.path.isfile(summary_path):
+            summary = pd.read_csv(summary_path)
+            old = (
+                summary["stat"].isin(stats)
+                & summary["tile"].isna()
+                & summary["path"].isna()
+            )
+            if old.any():
+                summary[~old].to_csv(summary_path, index=False)
+        if rows:
+            self.__append_to_csv(summary_path, pd.DataFrame(rows))
+
+    def geotiff_tiling_styles(self, tif_paths=None):
+        """
+        The web tile styles that ``tiles_from_geotiffs`` renders: the
+        names of the configured statistics, one per band of the inputs.
+
+        Parameters
+        ----------
+        tif_paths : str, list of str, dict or None
+            The input GeoTIFFs, as for ``tiles_from_geotiffs``. When None
+            and this tiler has already run ``tiles_from_geotiffs``, the
+            styles it rendered are returned; otherwise the inputs in
+            ``dir_input`` are checked.
+
+        Returns
+        -------
+        list of str
+            Style names, in band order.
+        """
+        if tif_paths is None and getattr(self, "_geotiff_tiling_styles", None):
+            # What the last tiles_from_geotiffs call actually rendered
+            return list(self._geotiff_tiling_styles)
+        paths = self._find_input_geotiffs(tif_paths)
+        with rasterio.open(paths[0]) as src:
+            band_count = src.count
+        return self.config.get_stat_names()[:band_count]
+
+    def _find_input_geotiffs(self, tif_paths=None):
+        """
+        Resolve the ``tif_paths`` argument of
+        ``tiles_from_geotiffs`` to a sorted list of file paths.
+        """
+        if tif_paths is None:
+            base = self.config.get("dir_input")
+            ext = self.config.get("ext_input")
+            exts = (ext,) if ext and ext.lower() in TIF_EXTENSIONS else TIF_EXTENSIONS
+        elif isinstance(tif_paths, dict):
+            base = tif_paths["path"]
+            ext = tif_paths.get("ext")
+            exts = (ext,) if ext else TIF_EXTENSIONS
+        elif isinstance(tif_paths, (str, Path)) and os.path.isdir(tif_paths):
+            base, exts = tif_paths, TIF_EXTENSIONS
+        elif isinstance(tif_paths, (str, Path)):
+            return [str(tif_paths)]
+        else:
+            return [str(p) for p in tif_paths]
+
+        exts = {e.lower() for e in exts}
+        paths = sorted(
+            str(p)
+            for p in Path(base).rglob("*")
+            if p.is_file() and p.suffix.lower() in exts
+        )
+        if not paths:
+            raise ValueError(
+                f"No GeoTIFFs with extension(s) {sorted(exts)} found in {base}"
+            )
+        return paths
 
     def rasterize_max_z_level(self, file_paths=None, overwrite=True):
         """
@@ -1055,3 +1397,46 @@ class RasterTiler:
         logger.info(f"Completed creation of {tiles_created} web tiles at z-level {z}.")
 
         return tiles_created
+
+
+def _split_antimeridian(box):
+    """Split a lon/lat box with west > east (crossing 180°) into two boxes."""
+    w, s, e, n = box
+    if w > e:
+        return [(w, s, 180.0, n), (-180.0, s, e, n)]
+    return [tuple(box)]
+
+
+def _bounds_intersect(a, b):
+    """Whether two (west, south, east, north) lon/lat boxes overlap.
+
+    Either box may cross the antimeridian (west > east).
+    """
+    return any(
+        p[0] < q[2] and p[2] > q[0] and p[1] < q[3] and p[3] > q[1]
+        for p in _split_antimeridian(a)
+        for q in _split_antimeridian(b)
+    )
+
+
+def _union_bounds(boxes):
+    """Smallest lon/lat box covering all boxes, as (west, south, east, north).
+
+    Boxes may cross the antimeridian (west > east). The result crosses it
+    too (west > east) when that covers the boxes with a narrower box, e.g.
+    for data spanning Alaska and Chukotka.
+    """
+    parts = [p for box in boxes for p in _split_antimeridian(box)]
+    south = min(p[1] for p in parts)
+    north = max(p[3] for p in parts)
+    west, east = min(p[0] for p in parts), max(p[2] for p in parts)
+    # The same, with longitudes in [0, 360] so that 180° isn't an edge;
+    # only possible when no box spans 0°
+    if any(p[0] < 0 < p[2] for p in parts):
+        return west, south, east, north
+    west360 = min(p[0] + 360 if p[0] < 0 else p[0] for p in parts)
+    east360 = max(p[2] + 360 if p[2] <= 0 else p[2] for p in parts)
+    if east360 - west360 < east - west:
+        west = west360 - 360 if west360 > 180 else west360
+        east = east360 - 360 if east360 > 180 else east360
+    return west, south, east, north
