@@ -1,6 +1,6 @@
 [project]
 name = "pdgworkflow"
-version = "1.1.0"
+version = "1.2.0"
 description = "PDG Visualization workflow."
 authors = [
     {name = "Robyn Thiessen-Bock", email = "thiessenbock@nceas.ucsb.edu"},
@@ -26,9 +26,13 @@ classifiers = [
 ]
 dependencies = [
     "Click >= 7.0",
-    "pdgraster @ git+https://github.com/PermafrostDiscoveryGateway/viz-raster.git@main",
-    "pdgstaging @ git+https://github.com/PermafrostDiscoveryGateway/viz-staging.git@main",
-    "pdg3dtiles @ git+https://github.com/PermafrostDiscoveryGateway/viz-3dtiles.git@main",
+    "colormaps >= 0.4.2",
+    "morecantile",
+    "rasterio",
+    "pdgraster @ git+https://github.com/PermafrostDiscoveryGateway/viz-raster.git@1.2.0",
+    "pdgstaging @ git+https://github.com/PermafrostDiscoveryGateway/viz-staging.git@1.2.0",
+    "pdg3dtiles @ git+https://github.com/PermafrostDiscoveryGateway/viz-3dtiles.git@1.2.0",
+    "py3dtiles>=12.1.1",
 ]
 
 [project.urls]
@@ -40,6 +44,7 @@ dev = [
     "pytest >= 7",
     "pre-commit >= 4.1",
     "black >= 24.1.1",
+    "flake8 >= 7.3.0",
 ]
 
 [build-system]

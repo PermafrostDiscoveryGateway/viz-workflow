@@ -57,6 +57,9 @@ class ConfigManager:
             The path and filename to save a CSV file that summarizes the
             data from the rasters that were created during the
             rasterization process.
+        - filename_h3_summary : str
+            The path and filename to save a CSV file that summarizes the files
+            and data created during the H3 spatial indexing process.
         - filename_config : str
             The path to the config file. This property will be set
             automatically if the config is passed as a path string. When
@@ -65,6 +68,9 @@ class ConfigManager:
         - title : str
             The title of the tileset. This will be used in the WMTSCapabilities.xml file.
             Defaults to "Placeholder Title".
+        - doi : str`
+            The DOI (Digital Object Identifier) for the workflow run. Defaults to 
+            'doi/placeholder'.
 
     - Filetypes for input and output data.
         - ext_input : str
@@ -76,6 +82,8 @@ class ConfigManager:
             The file extension to use for web tiles, e.g. '.png' or '.jpg'.
         - ext_footprints: str
             The file extension of footprint files, e.g. '.shp' or '.gpkg'.
+        - ext_h3 : str
+            The file extension to use for H3 vector files, e.g. '.gpkg'.
 
     - Properties. Names of properties added to polygons created during
       processing. These names cannot already exist in the input data. It is
@@ -312,6 +320,50 @@ class ConfigManager:
                 listed by
                 geopandas.GeoDataFrame.sindex.valid_query_predicates).
                 Defaults to 'intersects'.
+        - H3 options. Configuration for generating H3 spatial indices and H3 3D Tiles.
+            - dir_h3 : str
+                The directory to save H3 spatial index outputs to.
+            - h3_res : list of int
+                A list of H3 resolutions to process. Defaults to [1, 2, 3, 4, 5, 6, 7, 8].
+            - h3_intersect_cells: bool
+                Whether to split features that overlap multiple H3 polygons, such that area
+                and cover calculations are exactly accurate by polygon. Note that count values
+                are not split.
+            - h3_dissolve_overlaps: bool
+                Whether to union overlapping features prior to calculating H3 summaries.
+            - h3_attr_to_sum : dict or list of str
+                Attributes from the input data to aggregate using a sum function 
+                during H3 indexing. Can be passed as a simple list of column names 
+                (which defaults to assigning the total sum to the centroid cell), 
+                or a dictionary specifying the spatial aggregation strategy: 
+                {"split_across_cells": ["col1"], "anchor_to_centroid": ["col2"]}. 
+                Defaults to [].
+            - h3_attr_to_mean : list of str
+                A list of attributes from the input data to aggregate using a mean 
+                function during H3 indexing. Defaults to [].
+            - h3_land_polygons_path : str or None
+                The path to a vector file containing land polygons to use for bounding, 
+                masking, or clipping during H3 processing. Defaults to None.
+            - h3_area_epsg : str
+                The EPSG code used for equal-area calculations during H3 processing. 
+                Defaults to '6933'.
+            - h3_3dtiles : dict
+                A dictionary of configuration options specific to generating 3D 
+                Tiles from H3 spatial indices. Contains the following properties:
+                    - enabled : bool
+                        Whether to enable 3D tile generation for the H3 summaries. 
+                        Defaults to True.
+                    - nest_features : bool
+                        Whether to nest the raw, original features (raw/tileset.json) 
+                        inside the highest-resolution H3 tileset. Defaults to True.
+                    - deploy_dir : str
+                        The directory path where the H3 3D tileset release will be 
+                        saved. Defaults to 'h3_3dtiles'.
+                    - geom_errors : list of int or float
+                        A list of geometric error values corresponding to each H3 
+                        resolution level. This controls the Level of Detail (LOD) 
+                        and refinement threshold when rendering in Cesium. Defaults 
+                        to [100000, 50000, 25000, 10000, 5000, 3000, 1000, 500, 150].
 
     - Operation control flags. Control which operations are performed and
       whether to overwrite existing files.
@@ -330,6 +382,9 @@ class ConfigManager:
             Defaults to True.
         - enable_3dtiles : bool
             Whether to enable 3D tiles generation. Defaults to True.
+        - enable_h3 : bool
+            Whether to enable H3 spatial indexing/tiling operations. Defaults 
+            to False.
         - generate_wmtsCapabilities : bool
             Whether to generate WMTSCapabilities.xml document
         - enable_raster_parents : bool
@@ -340,6 +395,19 @@ class ConfigManager:
             Whether to create parent tiles for web tiles by resampling
             child tiles. Parent tiles provide lower resolution versions
             for pyramid tiling. Defaults to True.
+        - enable_geotiff_tiling : bool
+            Whether to tile the GeoTIFFs (PNG web tiles plus per-tile GeoTIFFs)
+            found in ``dir_input`` (with extension ``ext_input``, e.g.
+            ".tif"). Staging, rasterization and 3D tiles (which work on
+            vectors) are always skipped when this is set, whatever
+            enable_stager, enable_raster and enable_3dtiles say. Band *i* of the
+            input is rendered as ``statistics[i]``: its name is the web
+            tile style, and its palette, val_range (including z_config)
+            and nodata_val are applied. Unset val_range ends are filled
+            with the min/max across all inputs, so colors are consistent
+            across tiles. Pixels masked or equal to the GeoTIFF's nodata
+            value or nodata_val are transparent, and don't hide data in
+            other inputs where inputs overlap. Defaults to False.
 
     Example config:
     ---------------
@@ -390,10 +458,13 @@ class ConfigManager:
         "dir_3dtiles": "3dtiles",
         "dir_staged": "staged",
         "dir_input": "input",
+        "dir_h3": "h3",
+        "ext_h3": ".gpkg",
         "dir_footprints": "footprints",
         "filename_staging_summary": "staging_summary.csv",
         "filename_rasterization_events": "rasterization_events.csv",
         "filename_rasters_summary": "rasters_summary.csv",
+        "filename_h3_summary": "h3_summary.csv",
         "filename_config": "config.json",
         "title": "Placeholder Title",
         "doi": "doi/placeholder",
@@ -417,6 +488,7 @@ class ConfigManager:
         # Staging options
         "simplify_tolerance": 0.0001,
         # Tiling & rasterization options
+        "enable_h3": False,
         "tms_id": "WGS1984Quad",
         "tile_path_structure": ("style", "tms", "z", "x", "y"),
         "z_range": (0, 13),
@@ -445,6 +517,19 @@ class ConfigManager:
         ],
         "geometricError": None,
         "z_coord": 0,
+        "h3_res": [1,2,3,4,5,6,7,8],
+        "h3_intersect_cells": False,
+        "h3_dissolve_overlaps": False,
+        "h3_attr_to_sum": [],
+        "h3_attr_to_mean": [],
+        "h3_land_polygons_path": None,
+        "h3_area_epsg": "6933",
+        "h3_3dtiles": {
+            "enabled": True,
+            "nest_features": True,
+            "deploy_dir": "h3_3dtiles",
+            "geom_errors": [100000, 50000, 25000, 10000, 5000, 3000, 1000, 500, 150]
+        },
         # Deduplication options. Do not deduplicate by default.
         "deduplicate_at": None,
         "deduplicate_method": None,
@@ -464,6 +549,7 @@ class ConfigManager:
         "enable_raster_parents": True,
         "enable_web_tiles_parents": True,
         "generate_wmtsCapabilities": True,
+        "enable_geotiff_tiling": False,
     }
 
     tiling_scheme_map = {
@@ -495,6 +581,8 @@ class ConfigManager:
             if config.get("filename_config") is None:
                 config["filename_config"] = path
 
+        if config is None:
+            config = {}
         if not isinstance(config, dict):
             raise ValueError("config must be a dict or a path to a JSON file")
 
@@ -1024,6 +1112,8 @@ class ConfigManager:
             if val_range is None or overwrite:
                 val_range = stat_config["val_range"] = [None, None]
             return val_range
+        # z_config keys are strings, as in JSON and as get_value_range expects
+        z = str(z)
         z_config = stat_config.get("z_config")
         if z_config is None:
             z_config = stat_config["z_config"] = {}
@@ -1098,6 +1188,76 @@ class ConfigManager:
             max_val = self.get_value_range(stat, None)[1]
         return max_val
 
+    def configured_value_range(self, stat, z):
+        """
+        Get the (min, max) configured for a statistic at a z level: each
+        end from ``z_config`` for the z level, or else from ``val_range``.
+
+        Parameters
+        ----------
+        stat : str
+            The statistic name.
+        z : int
+            The z level.
+
+        Returns
+        -------
+        tuple
+            (min, max); an end is None if neither sets it.
+        """
+        z_range = self.get_value_range(stat, z) or [None, None]
+        general = self.get_value_range(stat) or [None, None]
+        lo = z_range[0] if z_range[0] is not None else general[0]
+        hi = z_range[1] if z_range[1] is not None else general[1]
+        return lo, hi
+
+    def resolve_value_range(self, stat, z, data_range=None):
+        """
+        Get the (min, max) to color a statistic at a z level with.
+
+        Each end is, in order of preference: the end configured for the z
+        level (``z_config``), the end configured for the statistic
+        (``val_range``), or the end of ``data_range``. Configured ends are
+        never changed.
+
+        Parameters
+        ----------
+        stat : str
+            The statistic name.
+        z : int
+            The z level.
+        data_range : tuple, optional
+            The (min, max) of the data, used for ends that aren't
+            configured.
+
+        Returns
+        -------
+        tuple
+            (min, max).
+
+        Raises
+        ------
+        ValueError
+            If an end is neither configured nor given by ``data_range``,
+            or if the min is greater than the max.
+        """
+        lo, hi = self.configured_value_range(stat, z)
+        dlo, dhi = data_range if data_range is not None else (None, None)
+        lo = dlo if lo is None else lo
+        hi = dhi if hi is None else hi
+        if lo is None or hi is None:
+            raise ValueError(
+                f"No value range for {stat} at z {z}: got ({lo}, {hi}) from "
+                "val_range, z_config and the data range; set val_range, or "
+                "load the data ranges (update_ranges) first"
+            )
+        if lo > hi:
+            raise ValueError(
+                f"Value range for {stat} at z {z} has min ({lo}) > max ({hi}); "
+                "check val_range and z_config, or give both ends"
+            )
+        return lo, hi
+
     def set_min(self, value, stat=None, z=None):
         """
         Set the minimum value for a statistic at a particular z level. If
@@ -1137,62 +1297,6 @@ class ConfigManager:
         # will return it
         value_range = self.create_value_range(stat, z)
         value_range[1] = value
-
-    def max_missing(self, stat, z, sub_general=False):
-        """
-        Whether the maximum value for a statistic at a particular z level
-        is missing. A maximum value is missing if no value is set for the
-        given z-level and statistic. If sub_general is True, then the
-        maximum value is missing only if there is also not a maximum value
-        set for the statistic (independently of the z-level).
-
-        Parameters
-        ----------
-        stat : str
-            The statistic name.
-        z : int
-            The z level.
-        sub_general : bool
-            When the max for the given z-level doesn't exist, whether or
-            not substituting with the general max for that stat is allowed.
-
-        Returns
-        -------
-        bool
-            Whether the maximum value is missing.
-        """
-        value_range = self.get_value_range(stat, z, sub_general)
-        if value_range is None:
-            return True
-        return value_range[1] is None
-
-    def min_missing(self, stat, z, sub_general=False):
-        """
-        Whether the minimum value for a statistic at a particular z level
-        is missing. A minimum value is missing if no value is set for the
-        given z-level and statistic. If sub_general is True, then the
-        minimum value is missing only if there is also not a minimum value
-        set for the statistic (independently of the z-level).
-
-        Parameters
-        ----------
-        stat : str
-            The statistic name.
-        z : int
-            The z level.
-        sub_general : bool
-            When the min for the given z-level doesn't exist, whether or
-            not substituting with the general min for that stat is allowed.
-
-        Returns
-        -------
-        bool
-            Whether the minimum value is missing.
-        """
-        value_range = self.get_value_range(stat, z, sub_general)
-        if value_range is None:
-            return True
-        return value_range[0] is None
 
     def get_raster_config(self):
         """
@@ -1283,6 +1387,7 @@ class ConfigManager:
                     "ext": self.get("ext_web_tiles"),
                 },
                 "3dtiles": {"path": self.get("dir_3dtiles"), "ext": ".json"},
+                "h3": {"path": self.get("dir_h3"), "ext": self.get("ext_h3")},
             },
         }
 
@@ -1334,6 +1439,21 @@ class ConfigManager:
             }
 
         return None
+    
+    def get_h3_config(self) -> dict:
+        return {
+            "h3_res": self.get("h3_res"),
+            "h3_intersect_cells": self.get("h3_intersect_cells") or False,
+            "dissolve_overlaps": self.get("h3_dissolve_overlaps") or False,
+            "attr_to_sum": self.get("h3_attr_to_sum") or [],
+            "attr_to_mean": self.get("h3_attr_to_mean") or [],
+            "land_polygons_path": self.get("h3_land_polygons_path"),
+            "area_epsg": self.get("h3_area_epsg"),
+            "out_base_dir": self.get("dir_h3"),
+            "out_ext": self.get("ext_h3"),
+            "summary_filename": self.get("filename_h3_summary"),
+            "h3_3dtiles": self.get("h3_3dtiles") or {},
+        }
 
     def deduplicate_at(self, step):
         """
@@ -1408,37 +1528,6 @@ class ConfigManager:
         else:
             return path
 
-    def update_ranges(self, new_ranges, save_config=True):
-        """
-        Update the value ranges for the statistics, only if there is a min
-        or max missing for a given z-level. A min or max is deemed to be
-        missing if there is not one set for the stat-z-level combination,
-        and there is not a general value set for the stat (independently of
-        z).
-
-        Parameters
-        ----------
-        new_ranges : dict
-            A dict of new value ranges for z-level within each statistic.
-            Example:
-                {
-                    'polygon_count': {
-                        '0': (0.8, None), '1': (0, 5),
-                } ...
-
-        save_config : bool
-            Whether to save the updated config to the config file.
-        """
-        for stat, zs in new_ranges.items():
-            for z, val_range in zs.items():
-                if self.min_missing(stat, z, True):
-                    self.set_min(val_range[0], stat, z)
-                if self.max_missing(stat, z, True):
-                    self.set_max(val_range[1], stat, z)
-
-        if save_config:
-            self.write(updated=True)
-
     def list_updates(self):
         """
         Compare what has changed between the original config and the
@@ -1494,13 +1583,17 @@ class ConfigManager:
 
     def is_raster_enabled(self):
         """
-        Check if raster processing (GeoTIFF generation) is enabled.
+        Check if raster processing (GeoTIFF generation) is enabled. It is
+        always disabled when GeoTIFF tiling is enabled, since
+        rasterization works on staged vectors.
 
         Returns
         -------
         bool
             Whether raster processing is enabled.
         """
+        if self.is_geotiff_tiling_enabled():
+            return False
         return self.get("enable_raster")
 
     def is_web_tiles_enabled(self):
@@ -1516,24 +1609,32 @@ class ConfigManager:
 
     def is_stager_enabled(self):
         """
-        Check if staging operations (vector tiling) are enabled.
+        Check if staging operations (vector tiling) are enabled. They are
+        always disabled when GeoTIFF tiling is enabled, since staging works
+        on vector inputs.
 
         Returns
         -------
         bool
             Whether staging operations are enabled.
         """
+        if self.is_geotiff_tiling_enabled():
+            return False
         return self.get("enable_stager")
 
     def is_3dtiles_enabled(self):
         """
-        Check if 3D tiles generation is enabled.
+        Check if 3D tiles generation is enabled. It is always disabled when
+        GeoTIFF tiling is enabled, since 3D tiles are made from staged
+        vectors.
 
         Returns
         -------
         bool
             Whether 3D tiles generation is enabled.
         """
+        if self.is_geotiff_tiling_enabled():
+            return False
         return self.get("enable_3dtiles")
 
     def is_raster_parents_enabled(self):
@@ -1567,6 +1668,21 @@ class ConfigManager:
             Whether WMTS capabilities generation is enabled.
         """
         return self.get("generate_wmtsCapabilities")
+    
+    def is_h3_enabled(self) -> bool:
+     return bool(self.get("enable_h3"))
+
+    def is_geotiff_tiling_enabled(self) -> bool:
+        """
+        Check if web tiles should be generated directly from existing
+        GeoTIFFs in ``dir_input`` (skipping staging and rasterization).
+
+        Returns
+        -------
+        bool
+            Whether GeoTIFF tiling is enabled.
+        """
+        return bool(self.get("enable_geotiff_tiling"))
 
     @staticmethod
     def to_hex(color_str):
